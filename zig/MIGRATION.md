@@ -41,7 +41,18 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
     the goal is code reuse via minimal adaptation, not a redesign inspired
     by orochi. Orochi is Devin's own AGPL-3.0-or-later project; as sole
     copyright holder he's relicensing the reused subset GPL-2.0-or-later
-    for eggdrop. Adapt the reusable TLS 1.3 + hardened-TLS-1.2 +
+    for eggdrop.
+
+    **Caveat (Devin, 2026-07-18): "the TLS library in Zig is new."** Yoroi is
+    a from-scratch, clean-room Zig TLS implementation — it does NOT carry
+    OpenSSL/BoringSSL's decades of production hardening. Its actual
+    reliability signal is its KAT/Wycheproof/fuzz test coverage
+    (`tls_kat.zig`, `wycheproof_kat.zig`, `tls_fuzz.zig`, etc.), not maturity
+    by reputation. This raises the bar on the "reuse, don't reinvent" rule
+    above rather than lowering it: the port must carry orochi's tested logic
+    AND its test coverage forward intact — never assume a piece is "probably
+    fine" because it's TLS-shaped, and never let eggdrop-tls improvise a
+    "simpler" version of anything orochi already got right through testing. Adapt the reusable TLS 1.3 + hardened-TLS-1.2 +
     PQ-hybrid-KX + x509/OCSP subset into `zig/src/crypto/`, replacing
     opssl's role for IRC server connections + the WebUI HTTPS listener —
     keeping the actual protocol/crypto logic (handshake state machine,
