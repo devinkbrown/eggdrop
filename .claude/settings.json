@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "command": "f=\"$FILE_PATH\"; case \"$f\" in *.zig) zig fmt \"$f\" 2>/dev/null || true;; esac",
+        "description": "Auto-format edited Zig files (zig/ tree only, no-op on everything else)"
+      }
+    ]
+  }
+}
