@@ -47,6 +47,14 @@
 #   merge     <name>                     git-merge the worker's branch directly
 #                                         (only correct if the worker committed; prefer
 #                                         `integrate`, which handles both cases + gates)
+#   note      <name> <message>           leave yourself a breadcrumb (dispatch progress,
+#                                         review verdict) — cheap, since a worker's
+#                                         transcript doesn't stream mid-flight
+#   notes     <name>                     show all breadcrumbs for a worker
+#   recover                              rebuild context after a compaction/new session —
+#                                         run this FIRST if you have no memory of in-flight
+#                                         work; NEVER re-dispatch a worker still running
+#   wave-new  <name...>                  provision several worktrees in one call
 #   drop      <name>                     remove worktree + branch (after integrate/reject)
 #   help
 #
@@ -78,6 +86,7 @@ wt_path() { echo "$WT_ROOT/eggdrop-$1"; }
 branch_name() { echo "eggdrop-zig/$1"; }
 pid_file() { echo "$STATE_DIR/$1.pid"; }
 log_file() { echo "$RUNS_DIR/$1.jsonl"; }
+notes_file() { echo "$STATE_DIR/$1.notes"; }
 
 die() { echo "fleet.sh: $*" >&2; exit 1; }
 
@@ -351,8 +360,63 @@ cmd_drop() {
   local branch; branch="$(branch_name "$name")"
   git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
   git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null
-  rm -f "$(pid_file "$name")"
+  rm -f "$(pid_file "$name")" "$(notes_file "$name")"
   echo "[fleet] dropped $name" >&2
+}
+
+# Cheap progress visibility WITHOUT polling the worker's transcript (which
+# doesn't stream — WORKER_CONTRACT.md's exact lesson: "the orchestrator
+# CANNOT see your state mid-flight" without an explicit signal). A Codex
+# worker can't call this itself (it's a shell helper, not a codex tool), so
+# `note` is mainly for YOU (the orchestrating session) to leave yourself a
+# breadcrumb between checks — e.g. `note <name> "dispatched, expect ~10min"`
+# right after `dispatch`, so `recover` after a compaction has more than a
+# bare worktree name to go on.
+cmd_note() {
+  local name="$1"; shift
+  local msg="$*"
+  [[ -z "$msg" ]] && die "note needs a message"
+  local ts; ts="$(date -Iseconds 2>/dev/null || date)"
+  echo "[$ts] $msg" >> "$(notes_file "$name")"
+}
+
+cmd_notes() {
+  local name="$1"
+  local nf; nf="$(notes_file "$name")"
+  [[ -f "$nf" ]] && cat "$nf" || echo "(no notes for $name)"
+}
+
+# Rebuild full context from disk — run this FIRST after a compaction or a
+# fresh session if you have no memory of in-flight work. Never re-dispatch
+# a worker that's already running just because you forgot about it.
+cmd_recover() {
+  echo "== eggdrop-zig worktrees ($WT_ROOT) ==" >&2
+  local any=0
+  for wt in "$WT_ROOT"/eggdrop-*; do
+    [[ -d "$wt" ]] || continue
+    any=1
+    local name; name="$(basename "$wt" | sed 's/^eggdrop-//')"
+    local state; state="$(cmd_state "$name")"
+    echo "-- $name [$state] --" >&2
+    local nf; nf="$(notes_file "$name")"
+    [[ -f "$nf" ]] && tail -3 "$nf" | sed 's/^/   /' >&2
+  done
+  [[ "$any" -eq 0 ]] && echo "  (none — clean slate)" >&2
+  echo "== eggdrop master (zig/) ==" >&2
+  echo "  HEAD: $(git -C "$REPO_ROOT" log --oneline -1)" >&2
+  echo "  zig/ dirty: $(git -C "$REPO_ROOT" status --porcelain -- zig/ | wc -l | tr -d ' ') files" >&2
+  echo "  next per MIGRATION.md:" >&2
+  grep -m1 '^\- \[ \]' "$REPO_ROOT/zig/MIGRATION.md" 2>/dev/null | sed 's/^/   /' >&2
+}
+
+# Provision several disjoint slices in one call — batch scaffolding only.
+# Each still needs its own `dispatch` with a distinct task (a shell loop
+# can't write N different prompts for you); this just removes the N-times
+# `new` boilerplate when you already know the slice names.
+cmd_wave_new() {
+  for name in "$@"; do
+    cmd_new "$name"
+  done
 }
 
 case "${1:-help}" in
@@ -365,6 +429,10 @@ case "${1:-help}" in
   integrate) shift; cmd_integrate "$@";;
   commit)    shift; cmd_commit "$@";;
   merge)     shift; cmd_merge "$@";;
+  note)      shift; cmd_note "$@";;
+  notes)     shift; cmd_notes "$@";;
+  recover)   cmd_recover;;
+  wave-new)  shift; cmd_wave_new "$@";;
   drop)      shift; cmd_drop "$@";;
   help|*)    sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
 esac
