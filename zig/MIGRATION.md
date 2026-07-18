@@ -49,6 +49,24 @@ itself owns.
   wrong for what Devin actually wants, that's a course-correction to raise
   explicitly — flagging it here rather than silently deciding either way.
 
+  **Future option, NOT current scope (Devin, 2026-07-18): "zig -> tcl our
+  own implementation... if it's needed."** A from-scratch pure-Zig Tcl
+  interpreter would close the FFI exception above and get Zigdrop to
+  genuinely zero C dependencies — Devin finds this appealing ("fun") but
+  explicitly conditional ("if it's needed"), not a commitment. This is a
+  multi-month undertaking on its own (a real Tcl 8.x-compatible interpreter:
+  parser, bytecode VM or tree-walker, the full command/proc/upvar/trace
+  semantics) — sequence it, if it happens at all, as a LATER, separate
+  effort after the FFI-bridge version proves the rest of Zigdrop out, not a
+  prerequisite for anything currently in flight (TLS, primitives, reactor).
+  Python is a much larger reimplementation problem than Tcl (CPython's C-
+  extension-backed stdlib alone is enormous) and isn't part of this same
+  future option unless separately raised. Note if pursued: Zig's own
+  standard library area has occasionally explored a home-grown scripting
+  concept, but no production-grade pure-Zig Tcl implementation is known to
+  exist today — this would be genuinely novel work, not a reuse-and-adapt
+  situation like the TLS port.
+
 ## Hard requirements
 
 - **Tcl script compatibility.** Existing eggdrop Tcl scripts (binds, `putserv`,
