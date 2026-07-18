@@ -306,8 +306,14 @@ cmd_integrate() {
   local wt; wt="$(wt_path "$name")"
   [[ -d "$wt" ]] || die "no such worktree: $name"
 
-  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
-    die "main tree is dirty — commit/stash before integrating $name (keeps lanes unmixed)"
+  # Scoped to zig/ only: this is a strangler-fig migration, and the live C
+  # tree (src/, libop/, config files) routinely carries its OWN unrelated
+  # in-progress work that has nothing to do with a zig/ integration and
+  # must not block it. A whole-repo dirty check would permanently wedge
+  # `integrate` the moment any C-side work is in flight (caught live: this
+  # repo had 4 unrelated dirty C files during the very first real use).
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- zig/)" ]]; then
+    die "zig/ has uncommitted changes outside this worker — commit/stash before integrating $name (keeps lanes unmixed; the C tree may be dirty independently, that's fine)"
   fi
 
   local patch; patch="$(mktemp)"
