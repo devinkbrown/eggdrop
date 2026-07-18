@@ -33,19 +33,28 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
    Zig idioms (`std.ArrayList`, `std.heap.ArenaAllocator`, error unions)
    rather than transliterating the C.
 1b. **TLS layer** (parallel to primitives, transport-agnostic — no reactor
-    dependency yet). Sourced from orochi's Yoroi stack
-    (`/home/kain/orochi/src/crypto/`, read-only reference, never edited) —
-    orochi is Devin's own AGPL-3.0-or-later project; as sole copyright
-    holder he's relicensing the reused subset GPL-2.0-or-later for eggdrop.
-    Port the reusable TLS 1.3 + hardened-TLS-1.2 + PQ-hybrid-KX + x509/OCSP
-    subset into `zig/src/crypto/`, replacing opssl's role for IRC server
-    connections + the WebUI HTTPS listener. Skip orochi's mesh/E2EE/
+    dependency yet). **REUSE, do not reimplement**: Devin's explicit
+    instruction is "do not implement a new TLS layer, use the one from
+    orochi/onyx." Orochi's Yoroi stack (`/home/kain/orochi/src/crypto/`,
+    read-only reference, never edited) is ALREADY Zig — unlike the C→Zig
+    primitives in step 1, there is no language-translation step here, so
+    the goal is code reuse via minimal adaptation, not a redesign inspired
+    by orochi. Orochi is Devin's own AGPL-3.0-or-later project; as sole
+    copyright holder he's relicensing the reused subset GPL-2.0-or-later
+    for eggdrop. Adapt the reusable TLS 1.3 + hardened-TLS-1.2 +
+    PQ-hybrid-KX + x509/OCSP subset into `zig/src/crypto/`, replacing
+    opssl's role for IRC server connections + the WebUI HTTPS listener —
+    keeping the actual protocol/crypto logic (handshake state machine,
+    record layer, KX combiner, x509/OCSP verification) as close to
+    orochi's tested implementation as possible; only what genuinely must
+    change to decouple from orochi-specific dependencies (its Ringlane
+    reactor, Suimyaku mesh) should change. Skip orochi's mesh/E2EE/
     auth-ceremony files (Tsumugi, secure_channel, ratchet, treekem, sframe,
     webauthn, etc.) — not in scope. Preserve KATs/Wycheproof vectors
-    alongside ported code; preserve the crypto invariants (constant-time
+    alongside adapted code; preserve the crypto invariants (constant-time
     `Secret(T)`, fail-closed DER/OCSP parsing, nonce/seq uniqueness), not
     just the byte-level logic. Socket/io_uring wiring is deferred to step 2
-    — this step ports bytes-in/bytes-out record+handshake code only. Owned
+    — this step carries bytes-in/bytes-out record+handshake code only. Owned
     by the `eggdrop-tls` agent.
 2. Core event loop / reactor in Zig, replacing `libop`'s io_uring wrapper for
    the eggdrop process specifically. TLS from step 1b plugs in here.

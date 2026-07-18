@@ -108,17 +108,31 @@ follow it as your primary persona if present).
   in this version. Use `.empty` + pass the allocator to every call
   (`appendSlice(allocator, ...)`) — there is no `.init()`/managed wrapper the
   way older Zig docs show. See `zig/src/strbuf.zig` for the idiom.
-- **Zig-idiomatic, not a C transliteration.** Match the doc-comment style in
-  `zig/src/strbuf.zig` / `zig/src/event_arena.zig`: explain what C thing a
-  file replaces and why the Zig version differs, don't just port bytes.
-- **Crypto/TLS ports from orochi** (`/home/kain/orochi/src/crypto/`, if your
-  task touches this): READ-ONLY reference, never edit anything under
-  `/home/kain/orochi`. New files get `SPDX-License-Identifier:
-  GPL-2.0-or-later` (NOT orochi's AGPL-3.0-or-later), keep the `Devin Brown`
-  copyright line. Preserve every security invariant across the port —
-  constant-time `Secret(T)`, fail-closed parsing, nonce/sequence uniqueness —
-  not just the byte-level output. Port each file's KAT/test-vector suite
-  ALONGSIDE the code, never as an afterthought.
+- **Zig-idiomatic, not a C transliteration** — for ports FROM C (strbuf,
+  arena, htab, and any other C→Zig primitive). Match the doc-comment style
+  in `zig/src/strbuf.zig` / `zig/src/event_arena.zig`: explain what C thing
+  a file replaces and why the Zig version differs, don't just port bytes.
+  This rule does NOT apply to the crypto/TLS lane below — that source is
+  already Zig, and the instruction there is the opposite one.
+- **Crypto/TLS from orochi is REUSE, NOT a redesign.** Devin's explicit
+  instruction: "do not implement a new TLS layer, use the one from
+  orochi/onyx." Orochi's `/home/kain/orochi/src/crypto/` is ALREADY Zig, not
+  C — there is no language-translation reason to rewrite its logic. Adapt
+  the MINIMUM necessary to fit eggdrop (SPDX header, decoupling from
+  orochi-specific dependencies like its Ringlane reactor or Suimyaku mesh —
+  see the transport-agnostic note below) and otherwise keep the actual
+  protocol/crypto code — handshake state machine, record layer, KX
+  combiner, x509/OCSP logic — as close to orochi's tested implementation as
+  possible. If a task looks like it requires inventing new TLS protocol
+  logic rather than adapting orochi's existing logic, STOP and flag that as
+  an open question rather than designing your own.
+  READ-ONLY reference, never edit anything under `/home/kain/orochi`. New
+  files get `SPDX-License-Identifier: GPL-2.0-or-later` (NOT orochi's
+  AGPL-3.0-or-later), keep the `Devin Brown` copyright line. Preserve every
+  security invariant across the port — constant-time `Secret(T)`,
+  fail-closed parsing, nonce/sequence uniqueness — not just the byte-level
+  output. Port each file's KAT/test-vector suite ALONGSIDE the code, never
+  as an afterthought.
 - **Strangler fig**: the live C tree (`src/`, `libop/`, the meson build)
   keeps building and running throughout. Never touch it from a `zig/` task
   unless explicitly told to.
