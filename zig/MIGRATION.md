@@ -1,4 +1,15 @@
-# eggdrop → Zig migration
+# eggdrop → Zig migration ("Zigdrop")
+
+**Naming (decided 2026-07-18, Devin):** the Zig implementation this migration
+produces will be called **Zigdrop**. The C source tree stays `eggdrop` (it's
+the strangler-fig target, not being renamed) — the git repo path, branch
+naming (`eggdrop-zig/*`), and `zig/fleet.sh`'s worktree naming are UNCHANGED
+for now to avoid destabilizing in-flight work (the `pq-kx` Codex dispatch is
+running against the current naming as of this decision). Zigdrop is the
+PRODUCT name for the eventual Zig binary/package; a coordinated rename of
+`zig/build.zig`'s package name, doc titles, and (much later) the repo itself
+is a deliberate future step, not done piecemeal mid-flight. Until that
+rename lands, "eggdrop-zig" and "Zigdrop" refer to the same thing.
 
 ## Approach
 
@@ -12,6 +23,17 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
   the whole Tcl API surface eggdrop scripts rely on) must keep working
   unmodified. The Zig core links against the same Tcl C API (`libtcl`) eggdrop
   already uses — Zig's C interop makes this direct (`@cImport` on `tcl.h`).
+- **Python script compatibility (decided 2026-07-18, Devin: "we will support
+  all python and tcl scripts from eggdrop").** This fork embeds real CPython
+  via `src/mod/python.mod/` — NOT a shim: `pycmds.c` alone is 5,815 lines of
+  command surface, plus `python.c` (282 lines, embeds `Python.h` directly,
+  `tclinterp` cross-reference into the Tcl interpreter) and `tclpython.c`
+  (132 lines, the Tcl↔Python bridge). Existing Python scripts must keep
+  working unmodified, same bar as Tcl. Zig can embed CPython via
+  `@cImport(Python.h)` the same way it embeds `tcl.h`; the bridge module
+  (`tclpython.c`) needs its own behavior-parity pass since it's the seam
+  between the two script engines. This is a SERIOUS scope addition, not an
+  afterthought — treat it as equal in weight to the Tcl bridge in sequencing.
 - **TOML config stays, reimplemented.** This fork already moved to
   `eggdrop.toml` (see `eggdrop-basic.toml`, `eggdrop-libera-perf.toml`) instead
   of the old `.conf` format. Keep that config surface; parse it with a Zig
@@ -70,9 +92,13 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
 2. Core event loop / reactor in Zig, replacing `libop`'s io_uring wrapper for
    the eggdrop process specifically. TLS from step 1b plugs in here.
 3. Config: TOML loader + the `Config`/`egg_config` struct shape, in Zig.
-4. Tcl bridge: bind table, `putserv`/`putlog`/etc. Tcl commands, script
-   loading — the part that must be bug-for-bug compatible with existing
-   scripts.
+4. Script-engine bridge: BOTH Tcl and Python, bug-for-bug compatible with
+   existing scripts. Bind table, `putserv`/`putlog`/etc. commands, script
+   loading, for each engine. Python is embedded CPython (`@cImport(Python.h)`)
+   with its own large command surface (`pycmds.c`, 5,815 lines in the C
+   original) — size the work accordingly, don't treat it as a Tcl footnote.
+   The `tclpython.c` cross-bridge needs an explicit behavior-parity pass of
+   its own once both engines exist independently.
 5. IRC protocol core (parser, dispatch), then modules (`.mod/` → Zig modules)
    one at a time, leaf/low-traffic modules first.
 6. Retire the meson C build once nothing depends on it.
