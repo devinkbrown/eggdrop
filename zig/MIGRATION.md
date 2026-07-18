@@ -34,17 +34,74 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
   (`tclpython.c`) needs its own behavior-parity pass since it's the seam
   between the two script engines. This is a SERIOUS scope addition, not an
   afterthought — treat it as equal in weight to the Tcl bridge in sequencing.
-- **TOML config stays, reimplemented.** This fork already moved to
-  `eggdrop.toml` (see `eggdrop-basic.toml`, `eggdrop-libera-perf.toml`) instead
-  of the old `.conf` format. Keep that config surface; parse it with a Zig
-  TOML implementation (`libop/src/toml.c` is the C reference for the schema,
-  not code to link against).
-- **Feature parity with this fork's additions**, not stock eggdrop: io_uring
-  I/O, opssl TLS, async thread-pool socket read-ahead, DNS resolution cache,
-  WebUI, IRCv3 batch/EXTBAN/SASL SCRAM, DCC transfer-rate/ETA, MOTD/banner
-  caching. Check `git log --oneline` on the C tree for the full feature list
-  before considering a module "ported" — losing a feature during rewrite is a
-  regression, not a simplification.
+- **TOML config stays, PLUS legacy `.conf` translation (decided 2026-07-18,
+  Devin: "all old configs can get translated etc").** This fork already
+  supports BOTH: TOML is the modern format (`eggdrop.toml`,
+  `eggdrop-basic.toml`, `eggdrop-libera-perf.toml`) and legacy `.conf` files
+  (`eggdrop.conf`, `eggdrop-basic.conf`, Tcl-flavored `loadmodule`/`set`
+  syntax) still load directly — see `FEATURES`: "Legacy .conf files still
+  supported." Zigdrop must preserve BOTH paths: parse TOML natively (Zig
+  implementation, `libop/src/toml.c` is the C reference for the schema only)
+  AND either load legacy `.conf` directly or translate it to the TOML shape
+  on load — a user's existing `.conf` must keep working without hand-editing,
+  whichever mechanism achieves that.
+- **Full feature parity — stock eggdrop core AND this fork's additions
+  (decided 2026-07-18, Devin: "support all features of the core eggdrop but
+  with massive security boost").** This supersedes the earlier narrower
+  "this fork's additions, not stock eggdrop" framing. `/home/kain/eggdrop/FEATURES`
+  is the canonical checklist — read it in full before considering ANY area
+  "ported." Summary (verify against the live file, it may grow):
+  IRCv3 caps (account-notify/tag, away-notify, cap-notify, chghost,
+  echo-message, extended-join, invite-notify, message-tags, monitor, SASL,
+  server-time, setname, userhost-in-names, WHOX, +typing), IRCX/Ophion
+  protocol (CREATE/PROP/ACCESS/+q), TLS 1.2/1.3 for server+botnet, SASL
+  (PLAIN/EXTERNAL/SCRAM-SHA-256/512/ECDSA-NIST256P/ECDH-X25519), IPv6,
+  Twitch IRC, botnet linking (shared user/ban/exempt/invite/ignore lists),
+  channel management (bans/exempts/invites/flood protection), DCC chat+file
+  transfer, per-channel-flag user database, Python (239 commands, 100% Tcl
+  parity — see the Python hard requirement above) + Tcl scripting (21
+  built-in modules), TOML+legacy-.conf config (above), 5 I/O backends
+  (io_uring/epoll/kqueue/IOCP/select — Zigdrop's own reactor, step 2, only
+  needs to cover platforms actually targeted; flag if Windows/Cygwin parity
+  is in scope), pluggable storage (LMDB default + flat-file), and this
+  fork's own additions (async thread-pool read-ahead, DNS resolution cache,
+  WebUI, DCC transfer-rate/ETA, MOTD/banner caching). Check `git log
+  --oneline` on the C tree too — `FEATURES` is a snapshot, not guaranteed
+  exhaustive. Losing a feature during rewrite is a regression, never a
+  simplification.
+- **Massive security boost (Devin, 2026-07-18) — a design pillar, not a
+  checkbox.** The C baseline (see `FEATURES`'s Security section) is already
+  real: CSPRNG (getrandom(2)/arc4random_buf) for all randomness, PBKDF2-SHA256
+  password hashing, a completed string-safety audit (zero raw
+  strcpy/sprintf/strcat/atoi/gets/strtok/strncpy/strncat/system/unbounded-
+  sscanf remaining), and build hardening (stack protector, FORTIFY_SOURCE,
+  full RELRO). Zigdrop's bar is ABOVE that baseline, not merely matching it:
+  - Preserve every C-side security property above — none of it is optional
+    just because Zig makes memory bugs harder to write.
+  - Zig's memory safety retires the ENTIRE bug class the C string-safety
+    audit had to chase file-by-file (buffer overflow, use-after-free,
+    uninitialized read) — this is a structural win, not a feature to
+    implement, but don't let it create false confidence: `@cImport`'d Tcl/
+    CPython/libtcl boundaries and any `unsafe`-equivalent Zig (raw pointer
+    arithmetic, `@ptrCast`) are exactly where that guarantee stops holding
+    and need the same scrutiny C code would.
+  - Script sandboxing is the highest-leverage NEW security work: Tcl and
+    Python scripts are third-party/user-supplied code with a large command
+    surface (239+ Python commands, full Tcl bind system) — this is the
+    bot's real attack surface, more than the wire protocol. Consider
+    resource limits, restricted command sets, and fail-closed boundaries
+    between script engines and core bot state as part of the script-bridge
+    work (sequencing step 4), not bolted on after.
+  - Crypto stays fail-closed, constant-time-where-secret, KAT-verified per
+    the TLS reuse requirement above — that discipline should extend to the
+    IRC protocol parser and script-command dispatch too (hostile/malformed
+    input handling), not just the crypto layer.
+  - Adversarial/exploit-style testing (attack the daemon, prove it fails
+    closed, harden what breaks) is real future scope — orochi has a mature
+    pattern for this (`orochi-hardener`: build→attack→harden loop, committed
+    regression tests for every hole found). A Zigdrop-equivalent agent is a
+    reasonable future addition once there's a running daemon to attack; not
+    needed yet at the primitives/crypto-foundation stage.
 
 ## Sequencing (strangler fig)
 
