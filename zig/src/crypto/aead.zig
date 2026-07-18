@@ -250,7 +250,7 @@ fn nonceSequence(nonce: Nonce96) CounterNonce {
 fn roundTrip(comptime A: type) !void {
     const key: A.Key = @splat(0xA5);
     const nonce: A.Nonce = @splat(0x07);
-    const aad = "suimyaku-outer-header|gen=1|kind=data";
+    const aad = "eggdrop-outer-header|gen=1|kind=data";
     const plaintext = "the quick brown fox jumps over the lazy dog";
 
     var aead = A.init(key, nonceSequence(nonce));

@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const crypto_mod = b.createModule(.{
+        .root_source_file = b.path("src/crypto/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     _ = b.addModule("crypto", .{
         .root_source_file = b.path("src/crypto/root.zig"),
         .target = target,
@@ -27,6 +32,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_primitives_tests = b.addRunArtifact(primitives_tests);
 
+    // Dedicated crypto test artifact/step so a future edit that breaks the
+    // primitives_mod -> root.zig -> crypto/root.zig refAllDecls chain fails
+    // loudly instead of silently dropping 53 crypto tests from `zig build test`.
+    const crypto_tests = b.addTest(.{
+        .root_module = crypto_mod,
+    });
+    const run_crypto_tests = b.addRunArtifact(crypto_tests);
+
+    const test_crypto_step = b.step("test-crypto", "Run crypto-only unit tests");
+    test_crypto_step.dependOn(&run_crypto_tests.step);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_primitives_tests.step);
+    test_step.dependOn(&run_crypto_tests.step);
 }
