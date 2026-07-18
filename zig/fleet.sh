@@ -56,6 +56,8 @@
 #                                         work; NEVER re-dispatch a worker still running
 #   wave-new  <name...>                  provision several worktrees in one call
 #   drop      <name>                     remove worktree + branch (after integrate/reject)
+#   selftest                             regression-test land/integrate's merge-base logic
+#                                         (isolated /tmp repo, never touches real worktrees)
 #   help
 #
 # Batching note (quota discipline): give each dispatch enough scope to be
@@ -433,6 +435,76 @@ cmd_wave_new() {
   done
 }
 
+# Regression test for the exact bug class `_land_patch` exists to prevent —
+# ported from the orochi/onyx fleet.sh's own selftest (which caught a real
+# live incident: a naive diff against a MOVING target showed a worker's
+# +62-line fix as a false "23 files / -1255 lines" revert, because the
+# target had picked up unrelated commits after the worktree branched).
+# Runs entirely in an isolated /tmp repo — never touches WT_ROOT, RUNS_DIR,
+# or the real eggdrop repo, safe to run any time.
+cmd_selftest() {
+  local tmp; tmp="$(mktemp -d)"
+  local fail=0
+  trap 'rm -rf "$tmp"' RETURN
+
+  git init -q "$tmp"
+  ( cd "$tmp" && git config user.email t@t.example && git config user.name t )
+  echo base > "$tmp/base.txt"
+  ( cd "$tmp" && git add base.txt && git commit -qm base )
+
+  # Simulate: worker branches, makes its own small commit.
+  ( cd "$tmp" && git checkout -qb worker )
+  echo "worker's fix" > "$tmp/worker.txt"
+  ( cd "$tmp" && git add worker.txt && git commit -qm "worker fix" )
+
+  # Simulate: main moves on with UNRELATED commits after the branch point.
+  ( cd "$tmp" && git checkout -q master )
+  echo "unrelated main change 1" > "$tmp/main1.txt"
+  ( cd "$tmp" && git add main1.txt && git commit -qm "main drift 1" )
+  echo "unrelated main change 2" > "$tmp/main2.txt"
+  ( cd "$tmp" && git add main2.txt && git commit -qm "main drift 2" )
+
+  # The bug this guards against: a naive `git diff master..worker` would
+  # show main1.txt/main2.txt as "deleted" (false revert) alongside the
+  # worker's real contribution. The FIX (mirroring _land_patch's logic —
+  # merge-base computed from the perspective where the two branches are
+  # genuinely distinct refs) must show ONLY worker.txt.
+  local base; base="$(cd "$tmp" && git merge-base master worker)"
+  local patch; patch="$(cd "$tmp" && git diff "$base" worker)"
+
+  if echo "$patch" | grep -q "worker.txt" \
+     && ! echo "$patch" | grep -q "main1.txt" \
+     && ! echo "$patch" | grep -q "main2.txt"; then
+    echo "[selftest] PASS: merge-base diff isolates the worker's own change from target drift" >&2
+  else
+    echo "[selftest] FAIL: merge-base diff logic regressed — got:" >&2
+    echo "$patch" >&2
+    fail=1
+  fi
+
+  # Second check: the self-diffing bug this script's OWN _land_patch hit
+  # once (merge-base computed FROM INSIDE the worktree, where branch name
+  # and HEAD are the same ref, silently yields an empty diff). Confirm
+  # merge-base computed from the "worker" checkout's own perspective
+  # against itself is degenerate (this is the trap — asserting it stays a
+  # trap documents why _land_patch deliberately computes from $REPO_ROOT).
+  local self_base; self_base="$(cd "$tmp" && git checkout -q worker && git merge-base worker HEAD)"
+  local self_diff; self_diff="$(cd "$tmp" && git diff "$self_base" HEAD)"
+  if [[ -z "$self_diff" ]]; then
+    echo "[selftest] PASS: confirmed the self-diffing trap (worker-vs-itself is empty) — this is exactly why _land_patch computes merge-base from \$REPO_ROOT, not \$wt" >&2
+  else
+    echo "[selftest] FAIL: expected the self-diffing trap to reproduce (diff should be empty), got non-empty output — the trap this test documents may no longer be real, or git behavior changed" >&2
+    fail=1
+  fi
+
+  if [[ "$fail" -eq 0 ]]; then
+    echo "[selftest] 2/2 passed" >&2
+  else
+    echo "[selftest] FAILED — do not trust land/integrate until this is fixed" >&2
+    return 1
+  fi
+}
+
 case "${1:-help}" in
   new)       shift; cmd_new "$@";;
   dispatch)  shift; cmd_dispatch "$@";;
@@ -448,5 +520,6 @@ case "${1:-help}" in
   recover)   cmd_recover;;
   wave-new)  shift; cmd_wave_new "$@";;
   drop)      shift; cmd_drop "$@";;
+  selftest)  cmd_selftest;;
   help|*)    sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
 esac

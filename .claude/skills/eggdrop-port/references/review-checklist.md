@@ -4,6 +4,19 @@ Loaded on-demand from `SKILL.md` step 4. This is the accumulated, hard-won
 checklist from real reviews on this migration (pq-kx, x509-core) — each item
 here caught something real, not a hypothetical.
 
+## Gate depth (standing constraint, ported from the orochi/onyx fleet's
+## DEV_PROCESS.md §9: "Full count-verified suite before any commit that
+## touches load-bearing code")
+
+`test-crypto` (the focused step) is for fast iteration DURING review — it's
+fine to run it repeatedly while checking a diff. But the FINAL gate before
+`integrate` commits anything crypto/TLS/PKI/security-relevant MUST be the
+full `zig build test`, not just `test-crypto`. Crypto is load-bearing by
+definition; a focused-suite-only gate is exactly the "filtered suite hid it"
+trap DEV_PROCESS.md's bottleneck table warns about. Non-load-bearing slices
+(pure primitives with no security role) can gate on their focused step alone
+— use judgment, but default to the full suite when in doubt.
+
 ## Reuse-not-reinvent (TLS/crypto slices)
 
 Devin's explicit instruction: "do not implement a new TLS layer, use the one
