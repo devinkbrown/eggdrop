@@ -1,46 +1,68 @@
 #!/usr/bin/env bash
 # zig/fleet.sh — lean Codex-worktree dispatcher for the eggdrop→Zig migration.
 #
-# Deliberately NOT the full orochi/onyx fleet.sh (783 lines, multi-repo,
-# landing-site-aware). eggdrop-zig is one repo with a much smaller migration
-# surface, so this stays small — but it carries the two fixes that actually
-# matter, both learned the hard way on the orochi/onyx fleet:
+# Deliberately NOT the full orochi/onyx fleet.sh (~800 lines, multi-repo,
+# landing-site-aware) or even db-fleet.sh's no-commit model — eggdrop-zig is
+# one repo, one orchestrator (no busy 16-worker fleet), so this stays lean.
+# It DOES port the load-bearing bug fixes and disciplines from
+# ~/.claude/{WORKER_CONTRACT,FLEET_PROTOCOL,DEV_PROCESS}.md and
+# ~/.claude/bin/{fleet.sh,db-fleet.sh} — the mature multi-repo fleet
+# infrastructure this project didn't originally know to reuse:
 #
 #   1. AGENTS.md auto-read: codex reads one AGENTS.md per directory walking
-#      git-root -> cwd, on EVERY `codex exec` in that worktree. Writing the
-#      eggdrop-zig house rules there ONCE means every dispatch after `new`
-#      is just the task-specific delta — not a re-typed multi-paragraph
-#      context dump (that's what made the first crypto-foundation dispatch
-#      prompt so expensive; this fixes it going forward).
-#   2. Real liveness: never classify a worker via `pgrep -f <slug>` (matches
-#      your OWN shell/grep invocation and reports a dead worker as alive).
-#      Classify by a RECORDED pid (kill -0) plus the actual `git diff` state.
+#      git-root -> cwd, on EVERY `codex exec` in that worktree. House rules
+#      written ONCE per worktree, not re-typed into every dispatch prompt.
+#   2. MERGE-BASE-SAFE diff/harvest (the `land` command, from db-fleet.sh's
+#      `harvest_diff`). BUG THIS FIXES: `git diff HEAD` silently returns
+#      EMPTY once a worker commits (HEAD already includes the commit) — hit
+#      this exact confusion inspecting the very first worker here. `land`
+#      diffs against merge-base with the pre-dispatch commit instead, so it
+#      captures the worker's edits whether committed on its branch OR left
+#      uncommitted in the working tree, either way.
+#   3. Automated `integrate`: land -> apply into the main tree -> gate ->
+#      commit on green / revert on red (never leaves the main tree dirty or
+#      red). Mirrors db-fleet.sh's `integrate`, adapted to `zig build test`.
+#   4. Sturdier liveness: recorded pid (kill -0) OR the run log still growing
+#      in the last 90s — codex can reparent, so pid-only liveness can miss a
+#      still-working worker (db-fleet.sh's `codex_live` lesson).
+#   5. Specialist-persona injection (`dispatch --agent NAME`): prepends the
+#      named eggdrop-* Claude agent's methodology (frontmatter stripped) so
+#      a Codex worker acts AS that specialist, not a generic prompt-follower
+#      — same pattern db-fleet.sh uses for darkbear-* agents.
+#   6. Dirty-main-tree guard before integrate — refuses to mix a worker's
+#      landing with unrelated uncommitted state in the main tree.
 #
 # COMMANDS
-#   new     <name> [--from REF]      provision a worktree + branch + AGENTS.md
-#   dispatch <name> <prompt...>      launch a background codex exec in it
-#   state   <name>                   running | done-ok | done-empty | failed | absent
-#   list                             dashboard of every eggdrop-zig worktree
-#   diff    <name>                   show the worker's diff (tracked + untracked)
-#   commit  <name> [message]         commit the worker's changes in the worktree
-#   merge   <name>                   merge the worker's branch into eggdrop master
-#                                     (run this ONLY after you've reviewed the diff —
-#                                     this script never auto-merges, on purpose)
-#   drop    <name>                   remove worktree + branch (after merge or reject)
+#   new       <name> [--from REF]        provision a worktree + branch + AGENTS.md
+#   dispatch  <name> [--agent NAME] <prompt...>   launch a background codex exec
+#   state     <name>                     running | done-ok | done-empty | failed | absent
+#   list                                 dashboard of every eggdrop-zig worktree
+#   land      <name> [pathspec...]       print the merge-base-safe patch (review this)
+#   diff      <name>                     alias for `land` (kept for muscle memory)
+#   integrate <name> [gate-step]         land -> apply -> gate -> commit-or-revert
+#                                         (gate-step defaults to `test`; use `test-crypto`
+#                                         etc. for a focused gate — see zig/build.zig)
+#   commit    <name> [message]           commit the worker's changes IN THE WORKTREE
+#                                         (rarely needed now that `integrate` exists)
+#   merge     <name>                     git-merge the worker's branch directly
+#                                         (only correct if the worker committed; prefer
+#                                         `integrate`, which handles both cases + gates)
+#   drop      <name>                     remove worktree + branch (after integrate/reject)
 #   help
 #
 # Batching note (quota discipline): give each dispatch enough scope to be
 # worth its cold Codex context — port a coherent group of files, not one
-# function at a time. Prefer 1 well-scoped job over 5 fragments.
+# function at a time. Prefer 1 well-scoped job over 5 fragments. Scout
+# before you spawn: grep for what you're about to ask for first — eggdrop-zig
+# has no feature-checker agent yet, so this is on you until one exists.
 #
-# Workflow shape (you, the orchestrating Claude session, do steps 3-4):
+# Recommended shape (you, the orchestrating Claude session, review + decide):
 #   ./fleet.sh new tls-handshake
-#   ./fleet.sh dispatch tls-handshake "port tls_record.zig + tls_resumption.zig ..."
-#   ./fleet.sh state tls-handshake        # poll until done-ok
-#   [Agent tool -> eggdrop-tls or eggdrop-zig-coder, independent review]
-#   ./fleet.sh diff tls-handshake         # spot-check yourself too
-#   ./fleet.sh commit tls-handshake "..." # if the worker didn't commit
-#   ./fleet.sh merge tls-handshake
+#   ./fleet.sh dispatch tls-handshake --agent eggdrop-tls "port tls_record.zig ..."
+#   ./fleet.sh state tls-handshake            # poll until done-ok
+#   [Agent tool -> eggdrop-tls or eggdrop-zig-coder, independent adversarial review]
+#   ./fleet.sh land tls-handshake             # read the actual patch yourself too
+#   ./fleet.sh integrate tls-handshake test-crypto   # apply + gate + commit, or revert
 #   ./fleet.sh drop tls-handshake
 
 set -uo pipefail
@@ -49,6 +71,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WT_ROOT="${EGGDROP_WT_ROOT:-/tmp/eggdrop-wt}"
 RUNS_DIR="${EGGDROP_RUNS_DIR:-/tmp/eggdrop-codex-runs}"
 STATE_DIR="${EGGDROP_STATE_DIR:-$WT_ROOT/.state}"
+AGENTS_DIR="${EGGDROP_AGENTS_DIR:-$HOME/.claude/agents}"
 mkdir -p "$WT_ROOT" "$RUNS_DIR" "$STATE_DIR"
 
 wt_path() { echo "$WT_ROOT/eggdrop-$1"; }
@@ -67,7 +90,8 @@ You are working inside a git worktree of Devin's eggdrop repo, on the Zig
 strangler-fig migration living under `zig/`. Read `zig/MIGRATION.md` first —
 it is the source of truth for the plan, sequencing, and hard requirements.
 This file is just the standing house rules; your actual task arrives as a
-separate message.
+separate message (possibly prefixed with a named specialist's methodology —
+follow it as your primary persona if present).
 
 ## Hard rules, every dispatch
 
@@ -93,21 +117,20 @@ separate message.
   (usually `zig/src/...` plus `zig/build.zig` / `zig/src/root.zig` for
   wiring, and a status-line append to `zig/MIGRATION.md` — never rewrite the
   rest of that doc).
-- **Prove it, don't claim it.** Before finishing, run `zig build test` from
+- **Prove it, don't claim it.** Before finishing, run `zig build test` (or
+  the focused step your task names, e.g. `zig build test-crypto`) from
   `zig/` yourself and report the REAL test count from the summary line, not
   an assumption. If you added tests, confirm the count actually grew.
 - **Commit your own work** in this worktree when done (a clear conventional
-  commit message) so the orchestrator can review the commit, not a pile of
-  uncommitted changes.
+  commit message) — the orchestrator's `land`/`integrate` handle both a
+  committed branch and leftover uncommitted changes, but a clean commit is
+  easier to review and is the expected default.
 
 No further messages after your task arrives — begin immediately, infer the
 owned file scope from the task if it isn't spelled out, never ask a
 clarifying question back (flag genuine ambiguity in your final report
 instead and make the most reasonable call).
 EOF
-  # Never let the worker accidentally commit its own contract file.
-  # (A linked worktree's `.git` is a FILE, not a dir — resolve the real
-  # common-dir's info/exclude via git itself rather than assuming the path.)
   local exclude_file
   exclude_file="$(git -C "$wt" rev-parse --git-path info/exclude 2>/dev/null)"
   if [[ -n "$exclude_file" ]]; then
@@ -135,6 +158,13 @@ cmd_new() {
 
 cmd_dispatch() {
   local name="$1"; shift
+  local agent=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --agent) agent="$2"; shift 2;;
+      *) break;;
+    esac
+  done
   local prompt="$*"
   [[ -z "$prompt" ]] && die "dispatch needs a prompt"
   local wt; wt="$(wt_path "$name")"
@@ -143,23 +173,61 @@ cmd_dispatch() {
   local lf; lf="$(log_file "$name")"
   [[ -f "$pf" ]] && kill -0 "$(cat "$pf")" 2>/dev/null && die "already running: $name"
 
-  # Task-only over stdin — no contract-prepend truncation bug (that bug was
-  # specific to an older double-write pattern; AGENTS.md replaces the
-  # contract-prepend entirely here, so this is just the task text).
+  local full_prompt="$prompt"
+  if [[ -n "$agent" ]]; then
+    local af="$AGENTS_DIR/$agent.md"
+    [[ -f "$af" ]] || die "no such agent file: $af"
+    # Strip the YAML frontmatter (between the two --- lines) and adopt the
+    # rest as the worker's persona/methodology, same pattern db-fleet.sh
+    # uses for darkbear-* agents — a Codex worker then acts AS the named
+    # eggdrop specialist instead of following a generic prompt.
+    local persona
+    persona="$(awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' "$af")"
+    full_prompt="ADOPT THE \"$agent\" EGGDROP SPECIALIST BELOW: work with its methodology, scope, and guardrails.
+
+$persona
+
+---
+
+YOUR TASK:
+
+$prompt"
+  fi
+
+  # Task-only over stdin — AGENTS.md carries the standing contract, so this
+  # is just the task-specific delta (+ the persona above, if requested).
   ( codex exec --dangerously-bypass-approvals-and-sandbox -C "$wt" \
-      --skip-git-repo-check -o "$RUNS_DIR/$name.md" --json - <<< "$prompt" \
+      --skip-git-repo-check -o "$RUNS_DIR/$name.md" --json - <<< "$full_prompt" \
       > "$lf" 2>&1 &
     echo $! > "$pf" )
   sleep 0.2
-  echo "[fleet] dispatched $name (pid $(cat "$pf" 2>/dev/null))" >&2
+  echo "[fleet] dispatched $name${agent:+ (as $agent)} (pid $(cat "$pf" 2>/dev/null))" >&2
+}
+
+# Real liveness: recorded pid alive, OR the run log still growing recently
+# (codex can reparent — a dead recorded pid does not necessarily mean the
+# worker itself died, per db-fleet.sh's codex_live lesson).
+_is_live() {
+  local name="$1"
+  local pf; pf="$(pid_file "$name")"
+  if [[ -f "$pf" ]] && kill -0 "$(cat "$pf")" 2>/dev/null; then
+    return 0
+  fi
+  local lf; lf="$(log_file "$name")"
+  if [[ -f "$lf" ]]; then
+    local now mtime
+    now="$(date +%s 2>/dev/null || echo 0)"
+    mtime="$(stat -c %Y "$lf" 2>/dev/null || echo 0)"
+    [[ "$((now - mtime))" -lt 90 ]] && return 0
+  fi
+  return 1
 }
 
 cmd_state() {
   local name="$1"
   local wt; wt="$(wt_path "$name")"
   [[ -d "$wt" ]] || { echo "absent"; return; }
-  local pf; pf="$(pid_file "$name")"
-  if [[ -f "$pf" ]] && kill -0 "$(cat "$pf")" 2>/dev/null; then
+  if _is_live "$name"; then
     echo "running"; return
   fi
   local dirty; dirty="$(git -C "$wt" status --porcelain 2>/dev/null)"
@@ -188,13 +256,32 @@ cmd_list() {
   done
 }
 
-cmd_diff() {
-  local name="$1"
+# Merge-base-safe patch: captures the worker's edits whether committed on
+# its branch OR left uncommitted in the working tree — `git diff HEAD` would
+# silently go empty in the first case (HEAD already includes the commit).
+_land_patch() {
+  local name="$1"; shift
   local wt; wt="$(wt_path "$name")"
-  git -C "$wt" --no-pager diff HEAD
-  echo "--- untracked ---"
-  git -C "$wt" status --porcelain | awk '/^\?\?/{print $2}'
+  [[ -d "$wt" ]] || die "no such worktree: $name"
+  git -C "$wt" add -A -N >/dev/null 2>&1 || true
+  # MUST compute merge-base from $REPO_ROOT, not $wt: inside the worktree,
+  # `branch_name` and `HEAD` are the SAME ref (the worktree's HEAD IS that
+  # branch), so `merge-base branch HEAD` there trivially returns the tip
+  # itself -> diffing HEAD against itself -> always empty. From $REPO_ROOT
+  # the two names resolve to genuinely distinct refs (master's HEAD vs the
+  # worker branch tip), giving the real pre-dispatch fork point. (Caught by
+  # actually running `land` against a real committed worker, not by
+  # inspection — the exact discipline this script exists to enforce.)
+  local base; base="$(git -C "$REPO_ROOT" merge-base HEAD "$(branch_name "$name")" 2>/dev/null)"
+  [[ -z "$base" ]] && base="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  git -C "$wt" diff "$base" -- "$@"
 }
+
+cmd_land() {
+  local name="$1"; shift
+  _land_patch "$name" "$@"
+}
+cmd_diff() { cmd_land "$@"; }
 
 cmd_commit() {
   local name="$1"; shift
@@ -210,6 +297,48 @@ cmd_merge() {
   git -C "$REPO_ROOT" merge --no-ff --no-edit "$branch"
 }
 
+# land -> apply into the main tree -> gate -> commit on green / revert on
+# red. Handles both a committed worker branch and leftover uncommitted
+# changes uniformly (via the merge-base patch), unlike `merge` (branch-only).
+cmd_integrate() {
+  local name="$1"; shift
+  local gate_step="${1:-test}"
+  local wt; wt="$(wt_path "$name")"
+  [[ -d "$wt" ]] || die "no such worktree: $name"
+
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+    die "main tree is dirty — commit/stash before integrating $name (keeps lanes unmixed)"
+  fi
+
+  local patch; patch="$(mktemp)"
+  _land_patch "$name" > "$patch"
+  if [[ ! -s "$patch" ]]; then
+    rm -f "$patch"
+    die "EMPTY patch for $name — worker produced no diff vs merge-base. Not a silent success; inspect the worktree."
+  fi
+
+  if ! ( cd "$REPO_ROOT" && git apply --3way --whitespace=nowarn "$patch" ); then
+    echo "[fleet] 3-way apply had conflicts — resolve manually in $REPO_ROOT, patch kept at $patch" >&2
+    return 1
+  fi
+  rm -f "$patch"
+
+  echo "[fleet] applied $name — gating (zig build $gate_step, from zig/)..." >&2
+  if ! ( cd "$REPO_ROOT/zig" && zig build "$gate_step" --summary all ); then
+    echo "[fleet] GATE FAILED for $name — reverting the apply" >&2
+    ( cd "$REPO_ROOT" && git checkout -- . && git clean -fdq )
+    return 6
+  fi
+
+  ( cd "$REPO_ROOT" && git add -A && git commit -q -m "feat(zig): integrate $name
+
+Landed via zig/fleet.sh integrate (merge-base-safe patch, gated on
+\`zig build $gate_step\` before commit). Review the diff before trusting
+blindly — this only proves the gate passed, not that a Claude review
+happened." )
+  echo "[fleet] integrated $name -> $(git -C "$REPO_ROOT" log --oneline -1)" >&2
+}
+
 cmd_drop() {
   local name="$1"
   local wt; wt="$(wt_path "$name")"
@@ -221,13 +350,15 @@ cmd_drop() {
 }
 
 case "${1:-help}" in
-  new)      shift; cmd_new "$@";;
-  dispatch) shift; cmd_dispatch "$@";;
-  state)    shift; cmd_state "$@";;
-  list)     cmd_list;;
-  diff)     shift; cmd_diff "$@";;
-  commit)   shift; cmd_commit "$@";;
-  merge)    shift; cmd_merge "$@";;
-  drop)     shift; cmd_drop "$@";;
-  help|*)   sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
+  new)       shift; cmd_new "$@";;
+  dispatch)  shift; cmd_dispatch "$@";;
+  state)     shift; cmd_state "$@";;
+  list)      cmd_list;;
+  land)      shift; cmd_land "$@";;
+  diff)      shift; cmd_diff "$@";;
+  integrate) shift; cmd_integrate "$@";;
+  commit)    shift; cmd_commit "$@";;
+  merge)     shift; cmd_merge "$@";;
+  drop)      shift; cmd_drop "$@";;
+  help|*)    sed -n '2,60p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
 esac
