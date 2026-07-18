@@ -394,10 +394,18 @@ solves for Claude Agent workers), `recover` (rebuild full context after a
 compaction or fresh session — worktree states + notes + the next
 `MIGRATION.md` item; run this FIRST if you have no memory of in-flight
 work, never re-dispatch a worker that's already running), `wave-new`
-(batch-provision worktrees). Also: [`/eggdrop-port`](../.claude/commands/eggdrop-port.md)
-is a project slash command that runs the WHOLE scout→dispatch→review→
-integrate→drop loop as one invocation. And a `PostToolUse` hook
-(`.claude/settings.json`) auto-formats edited `.zig` files with `zig fmt`.
+(batch-provision worktrees). Also: [`/eggdrop-port`](../.claude/skills/eggdrop-port/SKILL.md)
+is a proper Claude Skill (converted 2026-07-18 from an earlier slash command,
+per a "Skills — A Field Guide" reference Devin shared) that runs the WHOLE
+scout→dispatch→review→integrate→drop loop as one invocation —
+`disable-model-invocation: true` since it has real side effects (spends
+Codex quota, merges code), so it's explicit-invoke only, never auto-fires
+on inference. Its detailed review checklist (reuse-not-reinvent, KAT-
+corruption verification, security-pillar checks, the C-bridge boundary
+rules) lives in `.claude/skills/eggdrop-port/references/review-checklist.md`
+— a tier-3 resource loaded only when actually reviewing, not bloating the
+skill's main body. And a `PostToolUse` hook (`.claude/settings.json`)
+auto-formats edited `.zig` files with `zig fmt`.
 
 ## Agents
 
