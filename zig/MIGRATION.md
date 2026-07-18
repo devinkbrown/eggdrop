@@ -54,7 +54,9 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 
 - [x] `zig/` skeleton + this doc
 - [x] `strbuf` primitive ported (`zig/src/strbuf.zig`) — proof of pipeline
-- [ ] arena allocator wrapper
+- [x] arena allocator wrapper (`zig/src/event_arena.zig`, wraps
+      `std.heap.ArenaAllocator` — no need to hand-roll overflow blocks like
+      `op_arena.h` does, Zig's stdlib arena already does that)
 - [ ] event/reactor core
 - [ ] TOML config loader
 - [ ] Tcl C API bridge
