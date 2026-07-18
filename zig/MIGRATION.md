@@ -94,21 +94,59 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 slices to Codex in isolated git worktrees, with Claude (via `eggdrop-tls` /
 `eggdrop-zig-coder`) reviewing before merge — never auto-merged.
 
-    ./zig/fleet.sh new <name>              # worktree + branch + AGENTS.md
-    ./zig/fleet.sh dispatch <name> "..."   # background codex exec
-    ./zig/fleet.sh state <name>            # running | done-ok | done-empty | failed
+    ./zig/fleet.sh new <name>                        # worktree + branch + AGENTS.md
+    ./zig/fleet.sh dispatch <name> --agent eggdrop-tls "..."  # background codex exec,
+                                                       # adopts the named agent's methodology
+    ./zig/fleet.sh state <name>                       # running | done-ok | done-empty | failed
     # [independent Claude agent review here — the actual quality gate]
-    ./zig/fleet.sh diff <name>             # spot-check yourself too
-    ./zig/fleet.sh merge <name>            # only after review passes
-    ./zig/fleet.sh drop <name>             # cleanup
+    ./zig/fleet.sh land <name>                        # read the real patch yourself too
+    ./zig/fleet.sh integrate <name> [gate-step]        # apply -> gate -> commit, or revert
+    ./zig/fleet.sh drop <name>                         # cleanup
 
-The worktree's `AGENTS.md` (auto-read by every `codex exec` run inside it —
-not committed, listed in git's `info/exclude`) carries the standing house
-rules once per worktree — the Zig 0.17 unmanaged-`ArrayList` gotcha,
-strangler-fig scope discipline, crypto-port SPDX/invariant rules, and the
-prove-the-test-count requirement — so each `dispatch` only needs to state the
-task-specific delta, not a full context re-dump. Smoke-tested end-to-end
-2026-07-18: dispatch → state → verified in-scope commit → drop.
+Origin: this script started as a from-scratch guess, then got a second pass
+pulling the load-bearing fixes out of the MATURE multi-repo fleet
+infrastructure already living in `~/.claude/{WORKER_CONTRACT,FLEET_PROTOCOL,
+DEV_PROCESS}.md` and `~/.claude/bin/{fleet.sh,db-fleet.sh}` (built for
+orochi/onyx/darkbear) — this project didn't know that infrastructure existed
+until asked to go look. `zig/fleet.sh` stays deliberately smaller than those
+(single repo, one orchestrator, no busy N-worker fleet) but ports:
+
+- **`AGENTS.md` auto-read** — house rules written once per worktree, not
+  re-typed into every dispatch prompt (codex reads one `AGENTS.md` per
+  directory walking git-root → cwd, on every `codex exec` in that worktree).
+- **`--agent NAME` persona injection** — prepends the named eggdrop-*
+  Claude agent's actual methodology (frontmatter stripped) into the Codex
+  prompt, so a Codex worker acts AS that specialist instead of following a
+  generic instruction (pattern from db-fleet.sh's darkbear-* injection).
+- **`land`/`integrate`** — merge-base-safe patching + gate-then-commit-or-revert.
+
+Both real fixes below were caught by ACTUALLY RUNNING the commands against a
+real worker, not by code review — exactly the discipline this tool exists to
+enforce, applied recursively to itself:
+
+- **Bug found (`land`):** the first version computed merge-base *from inside
+  the worktree*, where the worker's branch name and `HEAD` are the same ref
+  — `merge-base(X,X)=X`, so it diffed `HEAD` against itself and silently
+  returned empty every time. Fixed by computing merge-base from
+  `$REPO_ROOT`, where the two ref names resolve to genuinely distinct
+  commits. (This is the SAME class of bug `land` exists to prevent —
+  `git diff HEAD` going empty post-commit — just relocated one level up.)
+- **Bug found (`integrate`):** the dirty-tree guard originally checked the
+  *whole* repo. eggdrop's live C tree routinely carries its own unrelated
+  in-progress work (strangler-fig, by design) — a whole-repo check
+  permanently wedges `integrate` the moment any C-side edit is in flight.
+  Scoped the guard to `git status --porcelain -- zig/` only.
+- **Limit noted, not a bug:** `integrate`'s automated gate proves the build
+  passed, not that new code was exercised — a ported file that never got
+  wired into `root.zig`/`build.zig` gates green while its own tests silently
+  never run. `integrate`'s commit message says so explicitly. This is why a
+  human/Claude review still gates real work before it's trusted, same as
+  the crypto-foundation merge earlier — `integrate` accelerates the
+  apply/gate mechanics, it doesn't replace the review.
+
+Smoke-tested end-to-end twice (2026-07-18): plain dispatch → state → commit
+→ drop, then `--agent` persona injection → `land` → `integrate` → verified
+gate + commit → reverted (throwaway task) → `drop`.
 
 Quota discipline: batch each dispatch into one coherent, well-scoped slice
 (e.g. "port the TLS record layer + its KATs") rather than fragmenting into
