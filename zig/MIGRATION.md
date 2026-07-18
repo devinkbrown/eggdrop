@@ -153,12 +153,29 @@ Quota discipline: batch each dispatch into one coherent, well-scoped slice
 many small dispatches — see [[feedback_model_effort_routing]] and
 [[reference_claude_codex_quota_mechanics]] in Devin's Claude memory for why.
 
+**v3 additions:** `note`/`notes` (cheap progress breadcrumbs — a worker's
+transcript doesn't stream mid-flight, same problem `WORKER_CONTRACT.md`
+solves for Claude Agent workers), `recover` (rebuild full context after a
+compaction or fresh session — worktree states + notes + the next
+`MIGRATION.md` item; run this FIRST if you have no memory of in-flight
+work, never re-dispatch a worker that's already running), `wave-new`
+(batch-provision worktrees). Also: [`/eggdrop-port`](../.claude/commands/eggdrop-port.md)
+is a project slash command that runs the WHOLE scout→dispatch→review→
+integrate→drop loop as one invocation. And a `PostToolUse` hook
+(`.claude/settings.json`) auto-formats edited `.zig` files with `zig fmt`.
+
 ## Agents
 
 - `eggdrop-zig-coder` — implement/review/self-gate general eggdrop-zig code,
   and author further eggdrop-zig agent files. Does not touch crypto/TLS.
 - `eggdrop-tls` — owns the TLS port from orochi's Yoroi stack into
   `zig/src/crypto/`. Reads orochi's `src/crypto/` read-only; never edits it.
-- No agent yet owns the live C tree (`src/`, `libop/`, meson) — it keeps
-  running throughout the migration but has no dedicated reviewer. Flagged,
-  not yet resolved.
+- `eggdrop-c-reviewer` — read-only reviewer for the live C tree (`src/`,
+  `libop/`, `opssl_backend.c`, meson). Fills the gap noted below; consult it
+  when a port needs to understand what the C side currently guarantees.
+- `eggdrop-feature-checker` — read-only pre-flight duplicate-work gate.
+  Scout before you spawn: check this BEFORE dispatching a "port/implement X"
+  task, so a session never re-ports something that already landed.
+- No agent yet IMPLEMENTS/fixes C (`eggdrop-c-reviewer` is read-only by
+  design — it reviews and explains, it doesn't write). If the C tree ever
+  needs an active fix mid-migration, that's still a flagged gap.
