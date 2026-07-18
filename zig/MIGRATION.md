@@ -72,17 +72,48 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] arena allocator wrapper (`zig/src/event_arena.zig`, wraps
       `std.heap.ArenaAllocator` — no need to hand-roll overflow blocks like
       `op_arena.h` does, Zig's stdlib arena already does that)
-- [x] Yoroi crypto foundation (`secret`, CSPRNG/DRBG, SHA-2/HMAC/HKDF,
-      TLS 1.3 key schedule, AEAD + published KATs) ported to `zig/src/crypto/`
 - [x] eggdrop-scoped agents authored: `eggdrop-zig-coder` (general
       implement/review/self-gate + agent-author, ~/.claude/agents/) and
       `eggdrop-tls` (Yoroi TLS port specialist, ~/.claude/agents/) — both
       imported/adapted from orochi's `zig-coder` and `yoroi-tls`
-- [ ] TLS layer ported from orochi's Yoroi stack (step 1b, `eggdrop-tls`)
+- [x] `zig/fleet.sh` — Codex-worktree dispatcher, see Workflow section below
+- [x] Step 1b, foundation slice: `secret`/CSPRNG-DRBG/SHA-2+HMAC+HKDF/
+      TLS-1.3-key-schedule/AEAD + published KATs, ported to `zig/src/crypto/`,
+      reviewed by `eggdrop-tls`, 111/111 tests passing
+- [ ] Step 1b, remainder: TLS 1.3/1.2 record+handshake, PQ-hybrid KX
+      (X25519MLKEM768), x509/OCSP/SCT/CRL — the actual TLS protocol layer on
+      top of the foundation above (`eggdrop-tls`)
 - [ ] event/reactor core
 - [ ] TOML config loader
 - [ ] Tcl C API bridge
 - [ ] first IRC module ported
+
+## Workflow (Codex dispatch)
+
+`zig/fleet.sh` is the dispatcher for handing scoped porting/implementation
+slices to Codex in isolated git worktrees, with Claude (via `eggdrop-tls` /
+`eggdrop-zig-coder`) reviewing before merge — never auto-merged.
+
+    ./zig/fleet.sh new <name>              # worktree + branch + AGENTS.md
+    ./zig/fleet.sh dispatch <name> "..."   # background codex exec
+    ./zig/fleet.sh state <name>            # running | done-ok | done-empty | failed
+    # [independent Claude agent review here — the actual quality gate]
+    ./zig/fleet.sh diff <name>             # spot-check yourself too
+    ./zig/fleet.sh merge <name>            # only after review passes
+    ./zig/fleet.sh drop <name>             # cleanup
+
+The worktree's `AGENTS.md` (auto-read by every `codex exec` run inside it —
+not committed, listed in git's `info/exclude`) carries the standing house
+rules once per worktree — the Zig 0.17 unmanaged-`ArrayList` gotcha,
+strangler-fig scope discipline, crypto-port SPDX/invariant rules, and the
+prove-the-test-count requirement — so each `dispatch` only needs to state the
+task-specific delta, not a full context re-dump. Smoke-tested end-to-end
+2026-07-18: dispatch → state → verified in-scope commit → drop.
+
+Quota discipline: batch each dispatch into one coherent, well-scoped slice
+(e.g. "port the TLS record layer + its KATs") rather than fragmenting into
+many small dispatches — see [[feedback_model_effort_routing]] and
+[[reference_claude_codex_quota_mechanics]] in Devin's Claude memory for why.
 
 ## Agents
 
