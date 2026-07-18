@@ -4,6 +4,7 @@
 
 pub const strbuf = @import("strbuf.zig");
 pub const event_arena = @import("event_arena.zig");
+pub const crypto = @import("crypto/root.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

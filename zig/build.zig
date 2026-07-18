@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    _ = b.addModule("crypto", .{
+        .root_source_file = b.path("src/crypto/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const primitives_tests = b.addTest(.{
         .root_module = primitives_mod,

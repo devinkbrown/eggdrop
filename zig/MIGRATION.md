@@ -72,6 +72,8 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] arena allocator wrapper (`zig/src/event_arena.zig`, wraps
       `std.heap.ArenaAllocator` — no need to hand-roll overflow blocks like
       `op_arena.h` does, Zig's stdlib arena already does that)
+- [x] Yoroi crypto foundation (`secret`, CSPRNG/DRBG, SHA-2/HMAC/HKDF,
+      TLS 1.3 key schedule, AEAD + published KATs) ported to `zig/src/crypto/`
 - [x] eggdrop-scoped agents authored: `eggdrop-zig-coder` (general
       implement/review/self-gate + agent-author, ~/.claude/agents/) and
       `eggdrop-tls` (Yoroi TLS port specialist, ~/.claude/agents/) — both
