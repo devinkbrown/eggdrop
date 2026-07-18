@@ -146,6 +146,63 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
     just the byte-level logic. Socket/io_uring wiring is deferred to step 2
     — this step carries bytes-in/bytes-out record+handshake code only. Owned
     by the `eggdrop-tls` agent.
+
+    ### C TLS backend reference (grounded by `eggdrop-c-reviewer`, 2026-07-18)
+
+    **Correction to an earlier assumption**: `libop/src/opssl_backend.c`'s
+    three-context split (`ssl_ctx`/`ssl_client_ctx`/`ssl_dot_ctx`) is **DEAD
+    CODE for eggdrop** — it's the Ophion/orochi-daemon path; eggdrop calls
+    none of its context-building entry points (`op_setup_ssl_server` etc.,
+    zero call sites in `src/`). **eggdrop's real TLS policy lives in
+    `src/tls.c`**, ONE global context (`ssl_ctx`, `src/tls.c:55`) shared by
+    every direction/role (outbound IRC, DCC, botnet links, DoT, WebUI HTTPS),
+    differentiated only per-handshake by flags/verify/host args to
+    `ssl_handshake()`. The record-layer I/O half of `opssl_backend.c`
+    (`op_ssl_read`/`op_ssl_write`, kTLS) IS live — eggdrop creates its own
+    `opssl_conn_t` but does record I/O through those functions. **Port
+    policy/verification/version/context from `src/tls.c`; port record-layer
+    I/O + partial-write + kTLS semantics from `opssl_backend.c`.**
+
+    - **Verification is off by default everywhere** (`ssl-verify-server`/
+      `-dcc`/`-clients`/`-bots` all default `0`, `src/tcl.c:172-175`), and
+      even when a verify flag is set, actual chain+hostname validation only
+      happens if `ssl-cafile`/`ssl-capath` is ALSO configured (both empty by
+      default) — no verify knob alone does anything without a trust store.
+      No system CA bundle fallback in eggdrop's path. Trust instead rests on
+      certfp/fingerprint pinning (`ssl_getfp`, `src/tls.c:93`), the historic
+      eggdrop pattern. **Relevant to the security-boost pillar**: this is a
+      real insecure-by-default posture worth Zigdrop deliberately deciding
+      about (safer default with documented opt-out?) rather than silently
+      replicating — flag for a human decision when the handshake port lands,
+      don't decide unilaterally.
+    - **DoT** (`src/mod/dns.mod/res.c:1519-1530`) reuses the SAME single
+      context and does NOT get mandatory-CA-or-refuse (inherits the
+      no-CA-configured-means-no-verification behavior above).
+    - **WebUI HTTPS** (`src/dcc.c:1372-1385`) uses the same global context,
+      always `verify=0` for WebUI, and does a **full `ssl_ctx` teardown/
+      reinit** immediately before its handshake ("reset ssl_ctx for
+      websocket", `src/dcc.c:1377`) — a stateful gotcha the port must
+      replicate carefully, not an incidental detail to drop.
+    - **One client keypair total** (`ssl-certificate`/`ssl-privatekey`),
+      used for every role — no separate WebUI or per-direction cert config.
+    - **TLS version floor is 1.2** (opssl itself has no SSLv3/1.0/1.1, no
+      downgrade fallback); `ssl-protocols` can pin 1.2-only or 1.3-only or
+      allow both. **PQ-hybrid KX is NOT enabled on eggdrop's context today**
+      — inherits opssl's default group policy; enabling it is new scope for
+      Zigdrop, not a parity requirement.
+    - **kTLS**: inbound-only, TLS 1.2/1.3, AES-128/256-GCM or
+      ChaCha20-Poly1305 only (CBC skipped), fail-closed on partial-state
+      promotion (`opssl_backend.c:501-570`).
+    - **Partial-write/retry contract the reactor integration must match**:
+      reads/writes translate opssl's WANT_READ/WANT_WRITE into
+      `errno=EAGAIN` + a sentinel; writes self-flush immediately and, on a
+      deferred-flush failure, synthesize an fd error into the owner's read
+      handler rather than silently going stale (`opssl_backend.c:605-611`).
+      Hard failures → `errno=EIO`.
+
+    Full detail (line-anchored) in the `eggdrop-c-reviewer` transcript this
+    session; the file list above is the concrete starting point for whoever
+    ports the handshake/record layer and wires it to a real socket.
 2. Core event loop / reactor in Zig, replacing `libop`'s io_uring wrapper for
    the eggdrop process specifically. TLS from step 1b plugs in here.
 3. Config: TOML loader + the `Config`/`egg_config` struct shape, in Zig.
