@@ -33,8 +33,9 @@ pub fn build(b: *std.Build) void {
     const run_primitives_tests = b.addRunArtifact(primitives_tests);
 
     // Dedicated crypto test artifact/step so a future edit that breaks the
-    // primitives_mod -> root.zig -> crypto/root.zig refAllDecls chain fails
-    // loudly instead of silently dropping 53 crypto tests from `zig build test`.
+    // primitives_mod -> root.zig -> crypto/root.zig import chain (including
+    // KX/X-Wing and their KATs) fails loudly instead of silently dropping the
+    // crypto suite from `zig build test`.
     const crypto_tests = b.addTest(.{
         .root_module = crypto_mod,
     });

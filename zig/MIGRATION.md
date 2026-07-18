@@ -183,6 +183,7 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] Step 1b, foundation slice: `secret`/CSPRNG-DRBG/SHA-2+HMAC+HKDF/
       TLS-1.3-key-schedule/AEAD + published KATs, ported to `zig/src/crypto/`,
       reviewed by `eggdrop-tls`, 111/111 tests passing
+- [x] Step 1b, PQ-hybrid KX slice: X25519MLKEM768 + X-Wing with ML-KEM-first combiners and KATs
 - [ ] Step 1b, remainder: TLS 1.3/1.2 record+handshake, PQ-hybrid KX
       (X25519MLKEM768), x509/OCSP/SCT/CRL — the actual TLS protocol layer on
       top of the foundation above (`eggdrop-tls`)
