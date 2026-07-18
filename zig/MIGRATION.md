@@ -49,6 +49,27 @@ itself owns.
   wrong for what Devin actually wants, that's a course-correction to raise
   explicitly — flagging it here rather than silently deciding either way.
 
+  **We control the security at this boundary (Devin, 2026-07-18: "we do
+  control the security").** Linking real Tcl/CPython does not mean
+  inheriting their default trust model — Zigdrop owns the policy on ITS
+  side of every FFI crossing:
+  - Every value crossing Zig↔C at the interpreter boundary is validated and
+    bounded on the Zig side (length caps, type checks, no blind trust of
+    what a C callback hands back) — this is the concrete instance of the
+    security pillar's "`@cImport` boundaries need the same scrutiny C code
+    would" rule, applied specifically here.
+  - Script sandboxing (already flagged as the highest-leverage new security
+    work) is OUR policy layered on top of the interpreter, not something
+    Tcl/CPython provide by default — resource limits, restricted command
+    sets, and fail-closed boundaries between script state and core bot
+    state are Zigdrop's to design and enforce, independent of whatever the
+    upstream interpreter allows by default.
+  - The C bridge is a NECESSARY dependency, not a trust boundary we
+    inherit — eggdrop-tls / eggdrop-zig-coder should treat the FFI seam
+    itself (marshalling, buffer ownership, error propagation from C back
+    into Zig error unions) as security-relevant code requiring the same
+    review rigor as the crypto port, not a thin mechanical wrapper.
+
   **Future option, NOT current scope (Devin, 2026-07-18): "zig -> tcl our
   own implementation... if it's needed."** A from-scratch pure-Zig Tcl
   interpreter would close the FFI exception above and get Zigdrop to
