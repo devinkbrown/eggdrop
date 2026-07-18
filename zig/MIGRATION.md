@@ -17,6 +17,38 @@ Clean-room Zig core, not a line-by-line port. Behavior parity, not code parity.
 The C tree keeps building and running throughout — this is a strangler fig, not
 a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them.
 
+**100% Zig, zero C, in the final binary (decided 2026-07-18, Devin: "wait
+everything should be 100% zig" → "write the replace of libop into zig. no
+C").** This is a hard constraint on the END STATE, not just a style
+preference: the finished Zigdrop binary links NO C code that eggdrop/libop
+itself owns.
+- **`libop`**: fully replaced by Zig equivalents (already the direction of
+  step 1 below — strbuf/arena/htab/event-reactor — but now explicit: not
+  "avoid porting libop," but "link zero of it in the final binary." `libop`
+  the C repo stays untouched on disk (it's shared infra other projects use),
+  Zigdrop just never links against it.
+- **`opssl`/TLS**: fully replaced by the Yoroi-derived Zig port (already
+  step 1b's plan — "replacing opssl's role," not linking it alongside).
+- **Storage (LMDB)**: the C fork's default backend is LMDB (a C library) with
+  flat-file as an alternative. Prefer a pure-Zig implementation — the
+  flat-file backend is the tractable near-term target; a pure-Zig
+  LMDB-compatible engine (or an on-disk-format-compatible replacement) is
+  real but harder scope, sequence it after the flat-file path proves out,
+  don't block on it.
+- **Necessary, bounded exception — Tcl/Python interpreters.** Real Tcl and
+  Python script compatibility (the hard requirement below, Devin: "support
+  all python and tcl scripts... unmodified") is only achievable by linking
+  the actual reference runtimes (`libtcl.so`/CPython) via Zig's `@cImport`
+  FFI — a from-scratch Zig reimplementation of either language could not
+  stay bug-for-bug compatible with real Tcl/CPython semantics, directly
+  contradicting that requirement. This is a technical necessity, not a
+  preference, and is DIFFERENT in kind from libop/opssl: those are
+  eggdrop's OWN C code being replaced; Tcl/Python are third-party language
+  runtimes Zigdrop calls into, the same way embedding a real interpreter is
+  normal practice for any host language. If this reasoning turns out to be
+  wrong for what Devin actually wants, that's a course-correction to raise
+  explicitly — flagging it here rather than silently deciding either way.
+
 ## Hard requirements
 
 - **Tcl script compatibility.** Existing eggdrop Tcl scripts (binds, `putserv`,
@@ -107,10 +139,13 @@ a branch cut. `zig/` grows alongside `src/` + `libop/` until it can replace them
 
 1. **Zig-native primitives layer** (this step). Not a port of `libop` itself
    — `libop` is shared C infra used by other C projects (ophion, orochi) and
-   stays untouched. Instead, build a small Zig equivalent of the primitives
-   eggdrop's core actually needs (strbuf, arena, htab, event/reactor), using
-   Zig idioms (`std.ArrayList`, `std.heap.ArenaAllocator`, error unions)
-   rather than transliterating the C.
+   stays untouched ON DISK (never edited). But per the 100% Zig / zero C
+   constraint above, Zigdrop links NONE of it — every primitive `libop`
+   provides gets its own Zig equivalent here (strbuf, arena, htab,
+   event/reactor, and whatever else eggdrop's core actually needs from it —
+   audit `libop/include/*.h` for the full surface, not just the pieces
+   already ported), using Zig idioms (`std.ArrayList`,
+   `std.heap.ArenaAllocator`, error unions) rather than transliterating the C.
 1b. **TLS layer** (parallel to primitives, transport-agnostic — no reactor
     dependency yet). **REUSE, do not reimplement**: Devin's explicit
     instruction is "do not implement a new TLS layer, use the one from
