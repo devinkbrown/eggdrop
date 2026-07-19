@@ -188,7 +188,7 @@ itself owns.
 1b. **TLS layer** (parallel to primitives, transport-agnostic — no reactor
     dependency yet). **REUSE, do not reimplement**: Devin's explicit
     instruction is "do not implement a new TLS layer, use the one from
-    orochi/onyx." Orochi's Armor stack (`/home/kain/orochi/src/crypto/`,
+    orochi/onyx." Orochi's Armor stack (`/home/kain/onyx-server/src/crypto/`,
     read-only reference, never edited) is ALREADY Zig — unlike the C→Zig
     primitives in step 1, there is no language-translation step here, so
     the goal is code reuse via minimal adaptation, not a redesign inspired

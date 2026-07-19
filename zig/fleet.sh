@@ -118,7 +118,7 @@ follow it as your primary persona if present).
   already Zig, and the instruction there is the opposite one.
 - **Crypto/TLS from orochi is REUSE, NOT a redesign.** Devin's explicit
   instruction: "do not implement a new TLS layer, use the one from
-  orochi/onyx." Orochi's `/home/kain/orochi/src/crypto/` is ALREADY Zig, not
+  orochi/onyx." Orochi's `/home/kain/onyx-server/src/crypto/` is ALREADY Zig, not
   C — there is no language-translation reason to rewrite its logic. Adapt
   the MINIMUM necessary to fit eggdrop (SPDX header, decoupling from
   orochi-specific dependencies like its Ringlane reactor or Suimyaku mesh —
@@ -128,7 +128,7 @@ follow it as your primary persona if present).
   possible. If a task looks like it requires inventing new TLS protocol
   logic rather than adapting orochi's existing logic, STOP and flag that as
   an open question rather than designing your own.
-  READ-ONLY reference, never edit anything under `/home/kain/orochi`. New
+  READ-ONLY reference, never edit anything under `/home/kain/onyx-server`. New
   files get `SPDX-License-Identifier: GPL-2.0-or-later` (NOT orochi's
   AGPL-3.0-or-later), keep the `Devin Brown` copyright line. Preserve every
   security invariant across the port — constant-time `Secret(T)`,
