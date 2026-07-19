@@ -27,7 +27,7 @@ itself owns.
   "avoid porting libop," but "link zero of it in the final binary." `libop`
   the C repo stays untouched on disk (it's shared infra other projects use),
   Zigdrop just never links against it.
-- **`opssl`/TLS**: fully replaced by the Yoroi-derived Zig port (already
+- **`opssl`/TLS**: fully replaced by the Armor-derived Zig port (already
   step 1b's plan — "replacing opssl's role," not linking it alongside).
 - **Storage (LMDB)**: the C fork's default backend is LMDB (a C library) with
   flat-file as an alternative. Prefer a pure-Zig implementation — the
@@ -188,7 +188,7 @@ itself owns.
 1b. **TLS layer** (parallel to primitives, transport-agnostic — no reactor
     dependency yet). **REUSE, do not reimplement**: Devin's explicit
     instruction is "do not implement a new TLS layer, use the one from
-    orochi/onyx." Orochi's Yoroi stack (`/home/kain/orochi/src/crypto/`,
+    orochi/onyx." Orochi's Armor stack (`/home/kain/orochi/src/crypto/`,
     read-only reference, never edited) is ALREADY Zig — unlike the C→Zig
     primitives in step 1, there is no language-translation step here, so
     the goal is code reuse via minimal adaptation, not a redesign inspired
@@ -196,7 +196,7 @@ itself owns.
     copyright holder he's relicensing the reused subset GPL-2.0-or-later
     for eggdrop.
 
-    **Caveat (Devin, 2026-07-18): "the TLS library in Zig is new."** Yoroi is
+    **Caveat (Devin, 2026-07-18): "the TLS library in Zig is new."** Armor is
     a from-scratch, clean-room Zig TLS implementation — it does NOT carry
     OpenSSL/BoringSSL's decades of production hardening. Its actual
     reliability signal is its KAT/Wycheproof/fuzz test coverage
@@ -308,7 +308,7 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
       `op_arena.h` does, Zig's stdlib arena already does that)
 - [x] eggdrop-scoped agents authored: `eggdrop-zig-coder` (general
       implement/review/self-gate + agent-author, ~/.claude/agents/) and
-      `eggdrop-tls` (Yoroi TLS port specialist, ~/.claude/agents/) — both
+      `eggdrop-tls` (Armor TLS port specialist, ~/.claude/agents/) — both
       imported/adapted from orochi's `zig-coder` and `yoroi-tls`
 - [x] `zig/fleet.sh` — Codex-worktree dispatcher, see Workflow section below
 - [x] Step 1b, foundation slice: `secret`/CSPRNG-DRBG/SHA-2+HMAC+HKDF/
@@ -412,7 +412,7 @@ auto-formats edited `.zig` files with `zig fmt`.
 
 - `eggdrop-zig-coder` — implement/review/self-gate general eggdrop-zig code,
   and author further eggdrop-zig agent files. Does not touch crypto/TLS.
-- `eggdrop-tls` — owns the TLS port from orochi's Yoroi stack into
+- `eggdrop-tls` — owns the TLS port from orochi's Armor stack into
   `zig/src/crypto/`. Reads orochi's `src/crypto/` read-only; never edits it.
 - `eggdrop-c-reviewer` — read-only reviewer for the live C tree (`src/`,
   `libop/`, `opssl_backend.c`, meson). Fills the gap noted below; consult it
