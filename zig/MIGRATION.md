@@ -317,6 +317,7 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] Step 1b, PQ-hybrid KX slice: X25519MLKEM768 + X-Wing with ML-KEM-first combiners and KATs
 - [x] Step 1b, X.509 core slice: bounded fail-closed DER parsing, classical chain-signature verification, validity/path/name-constraint policy, and property/negative-vector coverage, 141/141 crypto tests passing
 - [x] Step 1b, revocation slice: fail-closed OCSP/SCT/CRL parsing, signature/freshness/authorization checks, and KAT/negative-vector coverage, 196/196 crypto tests passing
+- [x] Step 1b, TLS record/resumption slice: checked no-wrap record sequences, caller-buffered AEAD framing, sealed rotating tickets, and replay/negative coverage, 214/214 crypto tests passing
 - [ ] Step 1b, remainder: TLS 1.3/1.2 record+handshake — the actual TLS protocol
       layer on top of the foundation above (`eggdrop-tls`)
 - [ ] event/reactor core

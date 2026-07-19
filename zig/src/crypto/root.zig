@@ -20,6 +20,8 @@ pub const x509_verify = @import("x509_verify.zig");
 pub const ocsp = @import("ocsp.zig");
 pub const sct = @import("sct.zig");
 pub const crl = @import("crl.zig");
+pub const tls_record = @import("tls_record.zig");
+pub const tls_resumption = @import("tls_resumption.zig");
 
 test {
     _ = @import("hash_kat.zig");
@@ -30,5 +32,7 @@ test {
     _ = ocsp;
     _ = sct;
     _ = crl;
+    _ = tls_record;
+    _ = tls_resumption;
     @import("std").testing.refAllDecls(@This());
 }

@@ -34,7 +34,8 @@ pub fn build(b: *std.Build) void {
 
     // Dedicated crypto test artifact/step so a future edit that breaks the
     // primitives_mod -> root.zig -> crypto/root.zig import chain (including
-    // KX/X-Wing, X.509 verification, OCSP/SCT/CRL, and their assurance suites)
+    // KX/X-Wing, X.509 verification, OCSP/SCT/CRL, TLS record/resumption,
+    // and their assurance suites)
     // fails loudly
     // instead of silently dropping the crypto suite from `zig build test`.
     const crypto_tests = b.addTest(.{

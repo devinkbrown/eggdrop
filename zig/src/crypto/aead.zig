@@ -170,6 +170,16 @@ pub fn Aead(comptime alg: AeadAlg) type {
             return .{ .key = SecretKey.init(key), .seal_nonces = seal_nonces };
         }
 
+        /// Construct for protocol layers, such as TLS 1.3, whose specification
+        /// derives each nonce externally. The owned counter is deliberately
+        /// disabled so accidentally calling `seal` fails closed; use
+        /// `sealExplicit` with the protocol-derived nonce instead.
+        pub fn initExplicit(key: Key) Self {
+            var disabled = CounterNonce.init(@splat(0));
+            disabled.exhausted = true;
+            return .{ .key = SecretKey.init(key), .seal_nonces = disabled };
+        }
+
         /// Construct with a fresh CSPRNG nonce base at key-establishment time.
         pub fn initRandom(key: Key) error{RandomSourceFailed}!Self {
             return init(key, try CounterNonce.random());
@@ -178,6 +188,14 @@ pub fn Aead(comptime alg: AeadAlg) type {
         /// Construct from a `Secret`-wrapped key and owned nonce sequence.
         pub fn fromSecret(key: SecretKey, seal_nonces: CounterNonce) Self {
             return .{ .key = key, .seal_nonces = seal_nonces };
+        }
+
+        /// Construct from a wrapped key for an externally derived nonce
+        /// protocol. See `initExplicit` for the fail-closed counter behavior.
+        pub fn fromSecretExplicit(key: SecretKey) Self {
+            var disabled = CounterNonce.init(@splat(0));
+            disabled.exhausted = true;
+            return .{ .key = key, .seal_nonces = disabled };
         }
 
         /// Zeroize the wrapped key. Call via `defer aead.deinit()`.
@@ -200,11 +218,26 @@ pub fn Aead(comptime alg: AeadAlg) type {
         ) Error!SealResult {
             if (out.len != plaintext.len) return Error.BufferLengthMismatch;
             const nonce = try self.seal_nonces.next();
+            const tag = try self.sealExplicit(nonce, aad, plaintext, out);
+            return .{ .nonce = nonce, .tag = tag };
+        }
+
+        /// Encrypt under an explicit protocol-derived nonce. The caller must
+        /// provide the uniqueness invariant; TLS record code does so with the
+        /// static traffic IV XOR a checked, strictly increasing sequence.
+        pub fn sealExplicit(
+            self: *const Self,
+            nonce: Nonce,
+            aad: []const u8,
+            plaintext: []const u8,
+            out: []u8,
+        ) Error!Tag {
+            if (out.len != plaintext.len) return Error.BufferLengthMismatch;
             var tag: Tag = undefined;
             var key = self.key.declassify();
             defer std.crypto.secureZero(u8, key[0..]);
             Impl.encrypt(out, &tag, plaintext, aad, nonce, key);
-            return .{ .nonce = nonce, .tag = tag };
+            return tag;
         }
 
         /// Decrypt `ciphertext` into `out` (which must be exactly
