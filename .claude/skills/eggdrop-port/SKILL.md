@@ -58,6 +58,17 @@ and sequencing — read it if you haven't this session. This file is the
    with `git show --stat`. Review found issues → report them, do NOT
    integrate.
 
+   **Timeout gotcha (hit live, tls-record slice):** the full `zig build
+   test` gate grows slower as the suite grows (433 tests and rising) —
+   `integrate`'s own gate call can outrun a tool's default ~2min timeout,
+   which kills the whole command mid-gate, leaving the patch APPLIED but
+   UNCOMMITTED (check `git log` vs `git status -- zig/` to tell). Pass an
+   explicit longer timeout on the `integrate` call, or if it already timed
+   out: don't re-run `integrate` (the patch is already applied, a second
+   `git apply` will fail) — just re-run the gate command directly with a
+   longer allowance, and if green, commit manually with a note explaining
+   the gate was verified out-of-band.
+
 6. **Clean up**: `bash zig/fleet.sh drop <slice-name>` once resolved either
    way — never leave a dead worktree lying around.
 
