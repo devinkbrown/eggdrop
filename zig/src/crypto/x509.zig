@@ -544,6 +544,16 @@ pub fn parseSctList(extn_value: []const u8) Error![]const u8 {
 /// validate the certificate (use `parse` for that). Standalone from
 /// `parseExtensions`. Fails closed on malformed DER.
 pub fn findSctListExtension(cert_der: []const u8) Error!?[]const u8 {
+    const extensions_value = (try certificateExtensionsValue(cert_der)) orelse return null;
+    return scanExtensionsForSct(extensions_value);
+}
+
+/// Validate the complete Certificate shell and return the `[3] EXPLICIT`
+/// extensions wrapper contents. The extensions field must be the final
+/// TBSCertificate field, as required by RFC 5280. This shared boundary walker
+/// prevents standalone extension hooks from accepting a valid-looking prefix
+/// followed by malformed or unconsumed certificate data.
+fn certificateExtensionsValue(cert_der: []const u8) Error!?[]const u8 {
     if (cert_der.len == 0) return error.EmptyInput;
     if (cert_der.len > MaxDerLen) return error.Oversize;
 
@@ -553,7 +563,9 @@ pub fn findSctListExtension(cert_der: []const u8) Error!?[]const u8 {
 
     var body = try top.child(cert_seq);
     const tbs = try body.readExpected(Tag.sequence);
-    // signatureAlgorithm and signatureValue are not needed to find extensions.
+    _ = try body.readExpected(Tag.sequence); // signatureAlgorithm
+    _ = try parseByteAlignedBitString(try body.readExpected(Tag.bit_string));
+    try body.expectEmpty();
 
     var tbs_reader = try body.child(tbs);
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -570,20 +582,28 @@ pub fn findSctListExtension(cert_der: []const u8) Error!?[]const u8 {
         const tag = try tbs_reader.peekTag();
         switch (tag) {
             0x81, 0x82 => _ = try tbs_reader.readTlv(), // issuer/subject UniqueID
-            Tag.context_3_constructed => return scanExtensionsForSct(tbs_reader, try tbs_reader.readTlv()),
-            else => return null,
+            Tag.context_3_constructed => {
+                const extensions = try tbs_reader.readTlv();
+                try tbs_reader.expectEmpty();
+                return extensions.value;
+            },
+            else => return error.InvalidTag,
         }
     }
     return null;
 }
 
-fn scanExtensionsForSct(parent: DerReader, ext_tlv: Tlv) Error!?[]const u8 {
-    var explicit = try parent.child(ext_tlv);
+fn scanExtensionsForSct(extensions_value: []const u8) Error!?[]const u8 {
+    var explicit = DerReader.init(extensions_value);
     const seq_tlv = try explicit.readExpected(Tag.sequence);
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var result: ?[]const u8 = null;
+    var extension_count: usize = 0;
     while (extensions.hasRemaining()) {
+        if (extension_count == MaxExtensions) return error.TooManyExtensions;
+        extension_count += 1;
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
@@ -594,10 +614,11 @@ fn scanExtensionsForSct(parent: DerReader, ext_tlv: Tlv) Error!?[]const u8 {
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
         if (std.mem.eql(u8, oid_tlv.value, &sct_list_extension_oid)) {
-            return try parseSctList(value.value);
+            if (result != null) return error.InvalidCertificate;
+            result = try parseSctList(value.value);
         }
     }
-    return null;
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +699,9 @@ pub fn buildPrecertTbs(out: []u8, leaf_der: []const u8) Error![]const u8 {
     try top.expectEmpty();
     var body = try top.child(cert_seq);
     const tbs = try body.readExpected(Tag.sequence);
-    // signatureAlgorithm / signatureValue are irrelevant to the TBS.
+    _ = try body.readExpected(Tag.sequence); // signatureAlgorithm
+    _ = try parseByteAlignedBitString(try body.readExpected(Tag.bit_string));
+    try body.expectEmpty();
 
     var tbs_reader = try body.child(tbs);
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -1525,6 +1548,10 @@ test "parseSctList rejects a non-OCTET-STRING wrapper and trailing bytes" {
 /// certificate for `parse` (issuer/validity/spki are empty), but enough for
 /// `findSctListExtension`, which only navigates structure to the extensions.
 fn buildCertWithExtensions(a: std.mem.Allocator, ext_der: []const u8) []u8 {
+    return buildCertWithExtensionsAndTbsSuffix(a, ext_der, "");
+}
+
+fn buildCertWithExtensionsAndTbsSuffix(a: std.mem.Allocator, ext_der: []const u8, suffix: []const u8) []u8 {
     const empty_seq = derTlv(a, Tag.sequence, "");
     const serial = derTlv(a, Tag.integer, &[_]u8{0x01});
     const extensions_wrapper = derTlv(a, Tag.context_3_constructed, ext_der);
@@ -1537,6 +1564,7 @@ fn buildCertWithExtensions(a: std.mem.Allocator, ext_der: []const u8) []u8 {
     tbs_body.appendSlice(a, empty_seq) catch unreachable; // subject
     tbs_body.appendSlice(a, empty_seq) catch unreachable; // subjectPublicKeyInfo
     tbs_body.appendSlice(a, extensions_wrapper) catch unreachable; // [3] extensions
+    tbs_body.appendSlice(a, suffix) catch unreachable;
     const tbs = derTlv(a, Tag.sequence, tbs_body.items);
 
     var cert_body: std.ArrayList(u8) = .empty;
@@ -1595,6 +1623,30 @@ test "findSctListExtension fails closed on malformed certificate DER" {
     try std.testing.expectError(error.Truncated, findSctListExtension(&[_]u8{0x30}));
     // Well-formed outer SEQUENCE but the TBS is cut off before extensions.
     try std.testing.expectError(error.Truncated, findSctListExtension(&[_]u8{ 0x30, 0x02, 0x30, 0x00 }));
+
+    // Extensions must be the final TBSCertificate field. A valid-looking SCT
+    // prefix cannot hide a surplus field after the extensions wrapper.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty_extensions = derTlv(a, Tag.sequence, "");
+    const surplus = derTlv(a, Tag.sequence, "");
+    const cert = buildCertWithExtensionsAndTbsSuffix(a, empty_extensions, surplus);
+    try std.testing.expectError(error.TrailingData, findSctListExtension(cert));
+    try std.testing.expectError(error.TrailingData, parseCrlDistributionPoint(cert));
+
+    // Matching an extension does not short-circuit validation of the remaining
+    // extension list; duplicate target extensions are rejected.
+    var one_ext: std.ArrayList(u8) = .empty;
+    one_ext.appendSlice(a, derTlv(a, Tag.oid, &sct_list_extension_oid)) catch unreachable;
+    one_ext.appendSlice(a, derTlv(a, Tag.octet_string, derTlv(a, Tag.octet_string, ""))) catch unreachable;
+    const extension = derTlv(a, Tag.sequence, one_ext.items);
+    var duplicate_body: std.ArrayList(u8) = .empty;
+    duplicate_body.appendSlice(a, extension) catch unreachable;
+    duplicate_body.appendSlice(a, extension) catch unreachable;
+    const duplicate_extensions = derTlv(a, Tag.sequence, duplicate_body.items);
+    const duplicate_cert = buildCertWithExtensions(a, duplicate_extensions);
+    try std.testing.expectError(error.InvalidCertificate, findSctListExtension(duplicate_cert));
 }
 
 // -- Precert TBS reconstruction tests ---------------------------------------
@@ -1823,45 +1875,21 @@ pub fn parseCrlDistributionPoint(cert_der: []const u8) Error!CrlDistributionPoin
 /// OCTET STRING content for `oid`, or null when the extension (or the entire
 /// extensions block) is absent.
 fn findExtensionValue(cert_der: []const u8, oid: []const u8) Error!?[]const u8 {
-    if (cert_der.len == 0) return error.EmptyInput;
-    if (cert_der.len > MaxDerLen) return error.Oversize;
-
-    var top = DerReader.init(cert_der);
-    const cert_seq = try top.readExpected(Tag.sequence);
-    try top.expectEmpty();
-
-    var body = try top.child(cert_seq);
-    const tbs = try body.readExpected(Tag.sequence);
-    var tbs_reader = try body.child(tbs);
-
-    if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
-        _ = try tbs_reader.readTlv(); // version [0] EXPLICIT
-    }
-    _ = try tbs_reader.readExpected(Tag.integer); // serialNumber
-    _ = try tbs_reader.readExpected(Tag.sequence); // signature
-    _ = try tbs_reader.readExpected(Tag.sequence); // issuer
-    _ = try tbs_reader.readExpected(Tag.sequence); // validity
-    _ = try tbs_reader.readExpected(Tag.sequence); // subject
-    _ = try tbs_reader.readExpected(Tag.sequence); // subjectPublicKeyInfo
-
-    while (tbs_reader.hasRemaining()) {
-        const tag = try tbs_reader.peekTag();
-        switch (tag) {
-            0x81, 0x82 => _ = try tbs_reader.readTlv(), // issuer/subject UniqueID
-            Tag.context_3_constructed => return try scanExtensionsFor(tbs_reader, try tbs_reader.readTlv(), oid),
-            else => return error.InvalidTag,
-        }
-    }
-    return null;
+    const extensions_value = (try certificateExtensionsValue(cert_der)) orelse return null;
+    return scanExtensionsFor(extensions_value, oid);
 }
 
-fn scanExtensionsFor(parent: DerReader, ext_tlv: Tlv, oid: []const u8) Error!?[]const u8 {
-    var explicit = try parent.child(ext_tlv);
+fn scanExtensionsFor(extensions_value: []const u8, oid: []const u8) Error!?[]const u8 {
+    var explicit = DerReader.init(extensions_value);
     const seq_tlv = try explicit.readExpected(Tag.sequence);
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var result: ?[]const u8 = null;
+    var extension_count: usize = 0;
     while (extensions.hasRemaining()) {
+        if (extension_count == MaxExtensions) return error.TooManyExtensions;
+        extension_count += 1;
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
@@ -1871,9 +1899,12 @@ fn scanExtensionsFor(parent: DerReader, ext_tlv: Tlv, oid: []const u8) Error!?[]
         }
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
-        if (std.mem.eql(u8, oid_tlv.value, oid)) return value.value;
+        if (std.mem.eql(u8, oid_tlv.value, oid)) {
+            if (result != null) return error.InvalidCertificate;
+            result = value.value;
+        }
     }
-    return null;
+    return result;
 }
 
 /// Parse a cRLDistributionPoints extnValue: `SEQUENCE OF DistributionPoint`.

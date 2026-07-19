@@ -17,6 +17,9 @@ pub const kx = @import("kx.zig");
 pub const xwing = @import("xwing.zig");
 pub const x509 = @import("x509.zig");
 pub const x509_verify = @import("x509_verify.zig");
+pub const ocsp = @import("ocsp.zig");
+pub const sct = @import("sct.zig");
+pub const crl = @import("crl.zig");
 
 test {
     _ = @import("hash_kat.zig");
@@ -24,5 +27,8 @@ test {
     _ = @import("kx_kat.zig");
     _ = @import("x509_props.zig");
     _ = @import("wycheproof_kat.zig");
+    _ = ocsp;
+    _ = sct;
+    _ = crl;
     @import("std").testing.refAllDecls(@This());
 }
