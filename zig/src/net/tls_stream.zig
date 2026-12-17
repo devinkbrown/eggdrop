@@ -203,6 +203,115 @@ pub const TlsContext = struct {
         return true;
     }
 
+    fn containsAsciiCI(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (haystack.len < needle.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    fn openSslAliasMatches(term: []const u8, negotiated: []const u8) bool {
+        const pairs = .{
+            .{ "ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" },
+            .{ "ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" },
+            .{ "ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" },
+            .{ "ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" },
+            .{ "ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" },
+            .{ "ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" },
+        };
+        inline for (pairs) |pair| {
+            if (std.ascii.eqlIgnoreCase(term, pair[0]) and std.ascii.eqlIgnoreCase(negotiated, pair[1])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn cipherAtomMatches(atom: []const u8, negotiated: []const u8) bool {
+        if (atom.len == 0) return false;
+        if (std.ascii.eqlIgnoreCase(atom, negotiated)) return true;
+        if (openSslAliasMatches(atom, negotiated)) return true;
+
+        const is_tls13 = std.ascii.eqlIgnoreCase(negotiated, "TLS_AES_128_GCM_SHA256") or
+            std.ascii.eqlIgnoreCase(negotiated, "TLS_AES_256_GCM_SHA384") or
+            std.ascii.eqlIgnoreCase(negotiated, "TLS_CHACHA20_POLY1305_SHA256");
+
+        if (std.ascii.eqlIgnoreCase(atom, "ALL") or
+            std.ascii.eqlIgnoreCase(atom, "DEFAULT") or
+            std.ascii.eqlIgnoreCase(atom, "HIGH") or
+            std.ascii.eqlIgnoreCase(atom, "AEAD") or
+            std.ascii.eqlIgnoreCase(atom, "FS") or
+            std.ascii.eqlIgnoreCase(atom, "PFS"))
+        {
+            return true;
+        }
+        if (std.ascii.eqlIgnoreCase(atom, "TLSv1.3")) return is_tls13;
+        if (std.ascii.eqlIgnoreCase(atom, "TLSv1.2")) return !is_tls13;
+        if (std.ascii.eqlIgnoreCase(atom, "ECDHE") or
+            std.ascii.eqlIgnoreCase(atom, "EECDH") or
+            std.ascii.eqlIgnoreCase(atom, "kECDHE"))
+        {
+            return !is_tls13 and containsAsciiCI(negotiated, "ECDHE");
+        }
+        if (std.ascii.eqlIgnoreCase(atom, "AESGCM")) {
+            return containsAsciiCI(negotiated, "AES") and containsAsciiCI(negotiated, "GCM");
+        }
+        if (std.ascii.eqlIgnoreCase(atom, "AES")) return containsAsciiCI(negotiated, "AES");
+        if (std.ascii.eqlIgnoreCase(atom, "AES128")) return containsAsciiCI(negotiated, "AES_128");
+        if (std.ascii.eqlIgnoreCase(atom, "AES256")) return containsAsciiCI(negotiated, "AES_256");
+        if (std.ascii.eqlIgnoreCase(atom, "CHACHA20") or
+            std.ascii.eqlIgnoreCase(atom, "CHACHA20-POLY1305"))
+        {
+            return containsAsciiCI(negotiated, "CHACHA20");
+        }
+        if (std.ascii.eqlIgnoreCase(atom, "GCM")) return containsAsciiCI(negotiated, "GCM");
+        if (std.ascii.eqlIgnoreCase(atom, "SHA256")) return containsAsciiCI(negotiated, "SHA256");
+        if (std.ascii.eqlIgnoreCase(atom, "SHA384")) return containsAsciiCI(negotiated, "SHA384");
+        if (std.ascii.eqlIgnoreCase(atom, "ECDSA") or std.ascii.eqlIgnoreCase(atom, "aECDSA")) {
+            return containsAsciiCI(negotiated, "_ECDSA_");
+        }
+        if (std.ascii.eqlIgnoreCase(atom, "RSA") or std.ascii.eqlIgnoreCase(atom, "aRSA")) {
+            return containsAsciiCI(negotiated, "_RSA_");
+        }
+        return false;
+    }
+
+    fn cipherTermMatches(term: []const u8, negotiated: []const u8) bool {
+        var sub_it = std.mem.tokenizeScalar(u8, term, '+');
+        var saw_any = false;
+        while (sub_it.next()) |atom| {
+            saw_any = true;
+            if (!cipherAtomMatches(atom, negotiated)) return false;
+        }
+        return saw_any;
+    }
+
+    /// Evaluate whether `negotiated` (an IANA suite name) satisfies an OpenSSL-style
+    /// `ssl-ciphers` policy string (`:`, `,`, or whitespace separated; `!`/`-` exclusions,
+    /// `+` intersections, IANA names, OpenSSL TLS 1.2 names, and family tokens).
+    pub fn cipherAllowedBySpec(spec: []const u8, negotiated: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, spec, ":, \t");
+        var saw_positive = false;
+        var matched_positive = false;
+        while (it.next()) |raw_tok| {
+            if (raw_tok.len == 0) continue;
+            if (raw_tok[0] == '!' or raw_tok[0] == '-') {
+                const body = raw_tok[1..];
+                if (body.len > 0 and cipherTermMatches(body, negotiated)) return false;
+                continue;
+            }
+            const pos_tok = if (raw_tok[0] == '+') raw_tok[1..] else raw_tok;
+            if (pos_tok.len == 0) continue;
+            saw_positive = true;
+            if (cipherTermMatches(pos_tok, negotiated)) matched_positive = true;
+        }
+        if (!saw_positive) return true;
+        return matched_positive;
+    }
+
     pub fn clearCertsAndKey(self: *TlsContext) void {
         for (self.cert_chain) |c| self.allocator.free(c);
         if (self.cert_chain.len > 0) self.allocator.free(self.cert_chain);
@@ -400,6 +509,8 @@ pub const TlsStream = struct {
     tx_queue: socket.WriteQueue,
     expected_certfp: ?[]u8 = null,
     certfp_checked: bool = false,
+    cipher_spec: ?[]u8 = null,
+    cipher_checked: bool = false,
     peer_eof: bool = false,
 
     pub fn initClient(allocator: std.mem.Allocator, ctx: *const TlsContext, opts: ClientConnectOptions) !TlsStream {
@@ -419,6 +530,11 @@ pub const TlsStream = struct {
             stream.expected_certfp = try allocator.dupe(u8, fp);
         }
         errdefer if (stream.expected_certfp) |fp| allocator.free(fp);
+
+        if (ctx.ciphers.len > 0) {
+            stream.cipher_spec = try allocator.dupe(u8, ctx.ciphers);
+        }
+        errdefer if (stream.cipher_spec) |cs| allocator.free(cs);
 
         switch (ver) {
             .tls12_only => {
@@ -467,6 +583,11 @@ pub const TlsStream = struct {
         };
         errdefer stream.tx_queue.deinit();
 
+        if (ctx.ciphers.len > 0) {
+            stream.cipher_spec = try allocator.dupe(u8, ctx.ciphers);
+        }
+        errdefer if (stream.cipher_spec) |cs| allocator.free(cs);
+
         switch (ver) {
             .tls12_only => {
                 const cfg = try ctx.serverConfig12(opts.request_client_cert);
@@ -491,6 +612,16 @@ pub const TlsStream = struct {
         self.rx_plain_buf.deinit(self.allocator);
         self.tx_queue.deinit();
         if (self.expected_certfp) |fp| self.allocator.free(fp);
+        if (self.cipher_spec) |cs| self.allocator.free(cs);
+    }
+
+    pub fn negotiatedCipherName(self: *const TlsStream) ?[]const u8 {
+        return switch (self.engine) {
+            .tls13_client => |*c| c.cipherName(),
+            .tls13_server => |*s| s.cipherName(),
+            .tls12_client => |*c| c.cipherName(),
+            .tls12_server => |*s| s.cipherName(),
+        };
     }
 
     pub fn handshakeDone(self: *const TlsStream) bool {
@@ -594,6 +725,13 @@ pub const TlsStream = struct {
         }
 
         if (self.handshakeDone()) {
+            if (!self.cipher_checked) {
+                self.cipher_checked = true;
+                if (self.cipher_spec) |cs| {
+                    const cn = self.negotiatedCipherName() orelse return error.CipherNotAllowed;
+                    if (!TlsContext.cipherAllowedBySpec(cs, cn)) return error.CipherNotAllowed;
+                }
+            }
             if (!self.certfp_checked) {
                 self.certfp_checked = true;
                 if (self.expected_certfp) |expected| {
@@ -1020,4 +1158,116 @@ test "TlsContext.validateCipherSpec accepts AEAD suites and rejects weak legacy 
     try std.testing.expect(!TlsContext.validateCipherSpec("RC4-MD5:RC4"));
     try std.testing.expect(!TlsContext.validateCipherSpec("DEFAULT:NULL"));
     try std.testing.expect(!TlsContext.validateCipherSpec("ECDHE-RSA-AES128-GCM-SHA256,aNULL"));
+}
+
+test "TlsContext.cipherAllowedBySpec and TlsStream enforce ssl-ciphers policy at runtime" {
+    try std.testing.expect(TlsContext.cipherAllowedBySpec("", "TLS_AES_128_GCM_SHA256"));
+    try std.testing.expect(TlsContext.cipherAllowedBySpec("HIGH:!RC4:!MD5", "TLS_AES_128_GCM_SHA256"));
+    try std.testing.expect(TlsContext.cipherAllowedBySpec("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256"));
+    try std.testing.expect(TlsContext.cipherAllowedBySpec("ECDHE+AESGCM", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"));
+    try std.testing.expect(TlsContext.cipherAllowedBySpec("ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+    try std.testing.expect(!TlsContext.cipherAllowedBySpec("!AES128", "TLS_AES_128_GCM_SHA256"));
+    try std.testing.expect(!TlsContext.cipherAllowedBySpec("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"));
+    try std.testing.expect(!TlsContext.cipherAllowedBySpec("ECDHE+CHACHA20", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"));
+    try std.testing.expect(!TlsContext.cipherAllowedBySpec("RC4-MD5", "TLS_AES_128_GCM_SHA256"));
+
+    const a = std.testing.allocator;
+    const kp = try ecdsa_p256.generateDeterministic(@splat(0x33));
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try x509_selfsign.buildSelfSignedEcdsaP256(&cert_buf, .{
+        .common_name = "cipher.test.local",
+        .dns_names = &.{"cipher.test.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x09, 0x0A },
+        .key_pair = kp,
+        .is_ca = true,
+    });
+    var cert_pem_buf: [2048]u8 = undefined;
+    const cert_pem = try pem.encode(&cert_pem_buf, "CERTIFICATE", cert_der);
+
+    var sec1_der: [39]u8 = undefined;
+    sec1_der[0] = 0x30;
+    sec1_der[1] = 37;
+    sec1_der[2] = 0x02;
+    sec1_der[3] = 0x01;
+    sec1_der[4] = 0x01;
+    sec1_der[5] = 0x04;
+    sec1_der[6] = 32;
+    @memcpy(sec1_der[7..39], &kp.secret_key.bytes);
+    var key_pem_buf: [256]u8 = undefined;
+    const key_pem = try pem.encode(&key_pem_buf, "EC PRIVATE KEY", &sec1_der);
+
+    var srv_ctx = TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(cert_pem, key_pem);
+
+    var cli_ctx_allow = TlsContext.init(a);
+    defer cli_ctx_allow.deinit();
+    try cli_ctx_allow.loadCaBundleFromMemory(cert_pem);
+    try cli_ctx_allow.setCiphers("HIGH:!RC4");
+
+    var negotiated_name: []const u8 = "";
+    {
+        var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer listener.deinit();
+        const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+        defer socket.closeFd(conn.fd);
+        var srv_fd: std.posix.fd_t = -1;
+        for (0..50) |_| {
+            if (try listener.accept()) |acc| {
+                srv_fd = acc.fd;
+                break;
+            }
+            socket.sleepMs(1);
+        }
+        defer socket.closeFd(srv_fd);
+
+        var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls13_only });
+        defer srv_tls.deinit();
+        var cli_tls = try TlsStream.initClient(a, &cli_ctx_allow, .{
+            .server_name = "cipher.test.local",
+            .verify_mode = .verify_peer,
+            .force_version = .tls13_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        try driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+        negotiated_name = cli_tls.negotiatedCipherName().?;
+        try std.testing.expectEqualStrings(negotiated_name, srv_tls.negotiatedCipherName().?);
+    }
+
+    var cli_ctx_deny = TlsContext.init(a);
+    defer cli_ctx_deny.deinit();
+    try cli_ctx_deny.loadCaBundleFromMemory(cert_pem);
+    try cli_ctx_deny.setCiphers("!AES128:!AES256:!CHACHA20");
+
+    {
+        var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer listener.deinit();
+        const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+        defer socket.closeFd(conn.fd);
+        var srv_fd: std.posix.fd_t = -1;
+        for (0..50) |_| {
+            if (try listener.accept()) |acc| {
+                srv_fd = acc.fd;
+                break;
+            }
+            socket.sleepMs(1);
+        }
+        defer socket.closeFd(srv_fd);
+
+        var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls13_only });
+        defer srv_tls.deinit();
+        var cli_tls = try TlsStream.initClient(a, &cli_ctx_deny, .{
+            .server_name = "cipher.test.local",
+            .verify_mode = .verify_peer,
+            .force_version = .tls13_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        try std.testing.expectError(error.CipherNotAllowed, driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd));
+    }
 }

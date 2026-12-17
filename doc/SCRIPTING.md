@@ -39,13 +39,13 @@ Legacy Eggdrop `.tcl` scripts written for Tcl 8.0–8.6 work alongside modern Tc
 
 ## Embedded CPython 3.14 (`python.zig`, `scripts/eggtools.py`)
 
-Build with `-Denable-python=true` to embed CPython 3.14:
+`zig build` automatically detects CPython 3.14 headers (`/usr/include/python3.14/Python.h`) and enables embedded Python when present (use `-Denable-python=false` for a zero-dependency binary, or `-Denable-python=true` to require it):
 
 ```sh
-cd zig && zig build -Denable-python=true
+cd zig && zig build
 ```
 
 Features:
-- Exposes all 247 commands via the `eggdrop` Python module and `eggdrop.tcl` cross-language invocation bridge (`py -> tcl` and `tcl -> py` `pysource`).
+- Exposes all 275 commands via the `eggdrop` Python module and `eggdrop.tcl` cross-language invocation bridge (`py -> tcl` and `tcl -> py` `pysource`).
 - [`scripts/eggtools.py`](../scripts/eggtools.py): Decorator-based bind helpers and ergonomic wrappers mirroring `alltools.tcl`.
 - `.py` paths listed under `[scripts] load = [...]` in `.toml` (or sourced via `pysource` / `loadmodule python`) are automatically dispatched to the Python engine.

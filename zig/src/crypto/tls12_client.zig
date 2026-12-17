@@ -604,6 +604,12 @@ pub const Client = struct {
         return if (self.selected_alpn) |p| p else null;
     }
 
+    /// IANA name of the negotiated cipher suite, or null before ServerHello selects one.
+    pub fn cipherName(self: *const Client) ?[]const u8 {
+        const suite = self.selected_suite orelse return null;
+        return suite.name();
+    }
+
     /// Advertise RFC 5077 SessionTicket support in the next `start()` so the
     /// server may issue a NewSessionTicket. Valid only before the handshake.
     pub fn requestSessionTicket(self: *Client) Error!void {

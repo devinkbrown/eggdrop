@@ -33,13 +33,19 @@ fn stemOfPath(path: []const u8) []const u8 {
     return base;
 }
 
+fn detectPython314(b: *std.Build, target: std.Build.ResolvedTarget) bool {
+    if (!target.query.isNative() or target.result.os.tag != .linux) return false;
+    std.Io.Dir.accessAbsolute(b.graph.io, "/usr/include/python3.14/Python.h", .{}) catch return false;
+    return true;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const os_tag = target.result.os.tag;
     const needs_libc = os_tag != .linux and os_tag != .windows;
 
-    const enable_python_opt = b.option(bool, "enable-python", "Link CPython 3.14 for embedded Python scripting") orelse false;
+    const enable_python_opt = b.option(bool, "enable-python", "Link CPython 3.14 for embedded Python scripting (default: auto-detect)") orelse detectPython314(b, target);
     const extra_modules = b.option([]const []const u8, "module", "Import and compile external legacy Eggdrop C module(s) (.c -> zig-out/modules/<name>.so)") orelse &.{};
 
     const no_py_opts = b.addOptions();
@@ -207,7 +213,7 @@ pub fn build(b: *std.Build) void {
     const test_script_step = b.step("test-script", "Run fast Phase 5 pure-Zig script engine tests (binds + egg_api + Tcl 9.1 & Tcl 8.x compat)");
     test_script_step.dependOn(&run_script_tests.step);
 
-    // Embedded CPython 3.14 + all 247 commands + tclpython cross-bridge tests
+    // Embedded CPython 3.14 + all 275 commands + tclpython cross-bridge tests
     const python_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

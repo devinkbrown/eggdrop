@@ -386,6 +386,14 @@ const CipherSuite = enum(u16) {
         };
     }
 
+    fn name(self: CipherSuite) []const u8 {
+        return switch (self) {
+            .tls_aes_128_gcm_sha256 => "TLS_AES_128_GCM_SHA256",
+            .tls_aes_256_gcm_sha384 => "TLS_AES_256_GCM_SHA384",
+            .tls_chacha20_poly1305_sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+        };
+    }
+
     fn hashLen(self: CipherSuite) usize {
         return switch (self.hashAlg()) {
             .sha256 => Sha256.hash_len,
@@ -930,6 +938,12 @@ pub const Client = struct {
 
     pub fn handshakeDone(self: *const Client) bool {
         return self.state == .connected and !self.read_failed;
+    }
+
+    /// IANA name of the negotiated cipher suite, or null before ServerHello selects one.
+    pub fn cipherName(self: *const Client) ?[]const u8 {
+        const suite = self.selected_suite orelse return null;
+        return suite.name();
     }
 
     pub fn serverCertDer(self: *const Client) ?[]const u8 {
