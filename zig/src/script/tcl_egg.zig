@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Eggdrop Tcl command bindings & runtime bridge (`src/tcl*.c` parity) over the
-//! pure-Zig Tcl 8.6 interpreter (`tcl.zig`) and unified `BotState` (`egg_api.zig`).
+//! pure-Zig Tcl 9.1 interpreter (`tcl.zig`, with Tcl 8.x compatibility layer in
+//! `tcl_compat.zig`) and unified `BotState` (`egg_api.zig`).
 
 const std = @import("std");
 const core = @import("../core/root.zig");
+const net = @import("../net/root.zig");
 const store = @import("../store/root.zig");
 const binds_mod = @import("binds.zig");
 const egg_api = @import("egg_api.zig");
@@ -13,11 +15,17 @@ const tcl = @import("tcl.zig");
 
 pub const UdefKind = enum { flag, int, str };
 
+pub const ExtCmdEntry = struct {
+    func: egg_api.ScriptExtCmdFn,
+    ctx: ?*anyopaque,
+};
+
 pub const TclEngine = struct {
     allocator: std.mem.Allocator,
     interp: tcl.Interp,
     bot: *egg_api.BotState,
     udef_defs: std.StringHashMapUnmanaged(UdefKind) = .{},
+    ext_cmds: std.StringHashMapUnmanaged(ExtCmdEntry) = .{},
 
     pub fn init(allocator: std.mem.Allocator, bot: *egg_api.BotState) !*TclEngine {
         const self = try allocator.create(TclEngine);
@@ -41,12 +49,20 @@ pub const TclEngine = struct {
             bot.hooks.ctx = self;
             bot.hooks.eval_script_fn = hookEvalScript;
         }
+        bot.hooks.script_ctx = self;
+        bot.hooks.add_script_cmd_fn = hookAddExtCmd;
+        bot.hooks.rem_script_cmd_fn = hookRemExtCmd;
         return self;
     }
 
     pub fn deinit(self: *TclEngine) void {
-        if (self.bot.hooks.ctx == @as(?*anyopaque, self) and self.bot.hooks.eval_script_fn == hookEvalScript) {
-            self.bot.hooks.eval_script_fn = null;
+        if (self.bot.hooks.script_ctx == @as(?*anyopaque, self)) {
+            if (self.bot.hooks.add_script_cmd_fn == hookAddExtCmd) self.bot.hooks.add_script_cmd_fn = null;
+            if (self.bot.hooks.rem_script_cmd_fn == hookRemExtCmd) self.bot.hooks.rem_script_cmd_fn = null;
+            self.bot.hooks.script_ctx = null;
+        }
+        if (self.bot.hooks.ctx == @as(?*anyopaque, self)) {
+            if (self.bot.hooks.eval_script_fn == hookEvalScript) self.bot.hooks.eval_script_fn = null;
             self.bot.hooks.ctx = null;
         }
         if (self.bot.binds.tcl_ctx == @as(?*anyopaque, self)) {
@@ -56,6 +72,11 @@ pub const TclEngine = struct {
         var it = self.udef_defs.iterator();
         while (it.next()) |e| self.allocator.free(e.key_ptr.*);
         self.udef_defs.deinit(self.allocator);
+
+        var eit = self.ext_cmds.iterator();
+        while (eit.next()) |e| self.allocator.free(e.key_ptr.*);
+        self.ext_cmds.deinit(self.allocator);
+
         self.interp.deinit();
         self.allocator.destroy(self);
     }
@@ -65,6 +86,24 @@ pub const TclEngine = struct {
         const res = try self.eval(code);
         defer self.allocator.free(res);
         return allocator.dupe(u8, res);
+    }
+
+    fn hookAddExtCmd(ctx: ?*anyopaque, name: []const u8, func: egg_api.ScriptExtCmdFn, cmd_ctx: ?*anyopaque) anyerror!void {
+        const self: *TclEngine = @ptrCast(@alignCast(ctx.?));
+        if (self.ext_cmds.getPtr(name)) |slot| {
+            slot.* = .{ .func = func, .ctx = cmd_ctx };
+        } else {
+            const k = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(k);
+            try self.ext_cmds.put(self.allocator, k, .{ .func = func, .ctx = cmd_ctx });
+        }
+        try self.interp.registerCommand(name, extCmdTrampoline, self);
+    }
+
+    fn hookRemExtCmd(ctx: ?*anyopaque, name: []const u8) void {
+        const self: *TclEngine = @ptrCast(@alignCast(ctx.?));
+        self.interp.unregisterCommand(name);
+        if (self.ext_cmds.fetchRemove(name)) |kv| self.allocator.free(kv.key);
     }
 
     pub fn syncGlobals(self: *TclEngine) !void {
@@ -114,8 +153,16 @@ pub const TclEngine = struct {
         };
     }
 
+    pub fn setCompatMode(self: *TclEngine, mode: tcl.CompatMode) !void {
+        try self.interp.setCompatMode(mode);
+    }
+
     pub fn sourceFile(self: *TclEngine, path: []const u8) ![]u8 {
         return self.interp.invoke(&.{ "source", path });
+    }
+
+    pub fn sourceFileWithCompat(self: *TclEngine, path: []const u8, mode: tcl.CompatMode) ![]u8 {
+        return self.interp.invoke(&.{ "source", "-compat", @tagName(mode), path });
     }
 
     fn registerEggCommands(self: *TclEngine) !void {
@@ -138,9 +185,16 @@ pub const TclEngine = struct {
         try self.interp.registerCommand("unbind", tclUnbind, self);
         try self.interp.registerCommand("channel", tclChannel, self);
         try self.interp.registerCommand("setudef", tclSetUdef, self);
+        try self.interp.registerCommand("renudef", tclRenUdef, self);
+        try self.interp.registerCommand("deludef", tclDelUdef, self);
+        try self.interp.registerCommand("getudefs", tclGetUdefs, self);
+        try self.interp.registerCommand("dnslookup", tclDnsLookup, self);
         try self.interp.registerCommand("ircxautoowner", tclIrcxAutoOwner, self);
-        try self.interp.registerCommand("loadhelp", tclNoop, self);
-        try self.interp.registerCommand("addlang", tclNoop, self);
+        try self.interp.registerCommand("loadhelp", tclLoadHelp, self);
+        try self.interp.registerCommand("unloadhelp", tclUnloadHelp, self);
+        try self.interp.registerCommand("addlang", tclAddLang, self);
+        try self.interp.registerCommand("addlangsection", tclAddLang, self);
+        try self.interp.registerCommand("dellangsection", tclDelLang, self);
         try self.interp.registerCommand("loadmodule", tclLoadModule, self);
         try self.interp.registerCommand("unloadmodule", tclUnloadModule, self);
     }
@@ -164,6 +218,24 @@ pub const TclEngine = struct {
         return .ok;
     }
 };
+
+fn extCmdTrampoline(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    const cmd_name = args[0];
+    const entry = engine.ext_cmds.get(cmd_name) orelse return interp.fail("invalid command name \"{s}\"", .{cmd_name});
+
+    var egg_args = try interp.allocator.alloc(egg_api.EggValue, args.len - 1);
+    defer interp.allocator.free(egg_args);
+    for (args[1..], 0..) |a, i| {
+        egg_args[i] = .{ .string = @constCast(a) };
+    }
+
+    var res = entry.func(entry.ctx, engine.bot.allocator, egg_args) catch |err| {
+        return interp.fail("{s}: {s}", .{ cmd_name, @errorName(err) });
+    };
+    defer res.deinit(engine.bot.allocator);
+    return res.toStringAlloc(interp.allocator);
+}
 
 fn eggApiTrampoline(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
     const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
@@ -216,6 +288,116 @@ fn tclUnbind(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tc
     return interp.allocator.dupe(u8, args[3]);
 }
 
+fn appendChannelSettingList(out: *std.ArrayList(u8), a: std.mem.Allocator, k: []const u8, v: []const u8) !void {
+    if (out.items.len > 0) try out.append(a, ' ');
+    try egg_api.appendTclListElem(out, a, k);
+    try out.append(a, ' ');
+    try egg_api.appendTclListElem(out, a, v);
+}
+
+fn formatChannelInfoAlloc(engine: *TclEngine, a: std.mem.Allocator, ch: *const store.channels.ChannelRecord) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+
+    try appendChannelSettingList(&out, a, "chanmode", ch.chanmode);
+    try out.print(a, " idle-kick {d} stopnethack-mode {d} revenge-mode {d}", .{
+        ch.idle_kick, ch.stopnethack_mode, ch.revenge_mode,
+    });
+    try appendChannelSettingList(&out, a, "need-op", ch.need_op);
+    try appendChannelSettingList(&out, a, "need-invite", ch.need_invite);
+    try appendChannelSettingList(&out, a, "need-key", ch.need_key);
+    try appendChannelSettingList(&out, a, "need-unban", ch.need_unban);
+    try appendChannelSettingList(&out, a, "need-limit", ch.need_limit);
+    try out.print(
+        a,
+        " flood-chan {d}:{d} flood-ctcp {d}:{d} flood-join {d}:{d} flood-kick {d}:{d} flood-deop {d}:{d} flood-nick {d}:{d}",
+        .{
+            ch.floods.chan.count, ch.floods.chan.seconds,
+            ch.floods.ctcp.count, ch.floods.ctcp.seconds,
+            ch.floods.join.count, ch.floods.join.seconds,
+            ch.floods.kick.count, ch.floods.kick.seconds,
+            ch.floods.deop.count, ch.floods.deop.seconds,
+            ch.floods.nick.count, ch.floods.nick.seconds,
+        },
+    );
+    try out.print(a, " aop-delay {d}:{d} ban-type {d} ban-time {d} exempt-time {d} invite-time {d} msg-rate {d}", .{
+        ch.aop_min, ch.aop_max, ch.ban_type, ch.ban_time, ch.exempt_time, ch.invite_time, ch.msg_rate,
+    });
+
+    for (store.channels.ChannelFlags.ALL_FLAG_NAMES) |fname| {
+        const val = ch.flags.getByName(fname) orelse false;
+        try out.print(a, " {c}{s}", .{ if (val) @as(u8, '+') else @as(u8, '-'), fname });
+    }
+
+    var udef_it = engine.udef_defs.iterator();
+    while (udef_it.next()) |ud| {
+        const uname = ud.key_ptr.*;
+        const kind = ud.value_ptr.*;
+        if (ch.udef.get(uname)) |uv| {
+            switch (uv) {
+                .flag => |b| try out.print(a, " {c}{s}", .{ if (b) @as(u8, '+') else @as(u8, '-'), uname }),
+                .int => |n| {
+                    var nbuf: [32]u8 = undefined;
+                    const ns = std.fmt.bufPrint(&nbuf, "{d}", .{n}) catch "0";
+                    try appendChannelSettingList(&out, a, uname, ns);
+                },
+                .str => |s| try appendChannelSettingList(&out, a, uname, s),
+            }
+        } else {
+            switch (kind) {
+                .flag => try out.print(a, " -{s}", .{uname}),
+                .int => try appendChannelSettingList(&out, a, uname, "0"),
+                .str => try appendChannelSettingList(&out, a, uname, ""),
+            }
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn applyChannelUdefTokens(engine: *TclEngine, ch: *store.channels.ChannelRecord, tokens: []const []const u8) !void {
+    var i: usize = 0;
+    while (i < tokens.len) {
+        const tok = tokens[i];
+        if (tok.len > 1 and (tok[0] == '+' or tok[0] == '-')) {
+            const name = tok[1..];
+            if (engine.udef_defs.get(name)) |k| {
+                if (k == .flag) {
+                    try ch.setUdef(name, .{ .flag = tok[0] == '+' });
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if (i + 1 < tokens.len) {
+            if (engine.udef_defs.get(tok)) |k| {
+                const val = tokens[i + 1];
+                switch (k) {
+                    .flag => {
+                        const b = std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
+                        try ch.setUdef(tok, .{ .flag = b });
+                        i += 2;
+                        continue;
+                    },
+                    .int => {
+                        const n = std.fmt.parseInt(i64, val, 10) catch 0;
+                        try ch.setUdef(tok, .{ .int = n });
+                        i += 2;
+                        continue;
+                    },
+                    .str => {
+                        const s = try ch.allocator.dupe(u8, val);
+                        errdefer ch.allocator.free(s);
+                        try ch.setUdef(tok, .{ .str = s });
+                        i += 2;
+                        continue;
+                    },
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 fn tclChannel(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
     const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
     if (args.len < 2) return interp.fail("wrong # args: should be \"channel subcommand ?arg ...?\"", .{});
@@ -234,26 +416,60 @@ fn tclChannel(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) t
             defer slices.deinit(interp.allocator);
             for (toks.items) |t| try slices.append(interp.allocator, t);
             try ch.applyTokens(slices.items);
+            try applyChannelUdefTokens(engine, ch, slices.items);
         }
         return interp.allocator.dupe(u8, "");
     } else if (std.mem.eql(u8, sub, "set") and args.len >= 4) {
         const ch = engine.bot.channels.findByDname(args[2]) orelse return interp.fail("no such channel {s}", .{args[2]});
         try ch.applyTokens(args[3..]);
+        try applyChannelUdefTokens(engine, ch, args[3..]);
+        const empty_fr = core.flags.FlagRecord{};
+        for (args[3..]) |tok| {
+            _ = engine.bot.binds.trigger("chanset", ch.dname, &empty_fr, .{}, &.{ ch.dname, tok });
+        }
         return interp.allocator.dupe(u8, "");
     } else if (std.mem.eql(u8, sub, "remove") and args.len >= 3) {
         _ = engine.bot.channels.removeChannel(args[2]);
         return interp.allocator.dupe(u8, "");
+    } else if (std.mem.eql(u8, sub, "info") and args.len >= 3) {
+        const ch = engine.bot.channels.findByDname(args[2]) orelse return interp.fail("no such channel {s}", .{args[2]});
+        return formatChannelInfoAlloc(engine, interp.allocator, ch);
     } else if (std.mem.eql(u8, sub, "get") and args.len >= 4) {
         const ch = engine.bot.channels.findByDname(args[2]) orelse return interp.fail("no such channel {s}", .{args[2]});
-        if (std.mem.eql(u8, args[3], "chanmode")) return interp.allocator.dupe(u8, ch.chanmode);
-        if (std.mem.eql(u8, args[3], "bitch")) return interp.allocator.dupe(u8, if (ch.flags.bitch) "1" else "0");
-        if (std.mem.eql(u8, args[3], "autoop")) return interp.allocator.dupe(u8, if (ch.flags.autoop) "1" else "0");
-        if (std.mem.eql(u8, args[3], "idle-kick")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.idle_kick});
-        if (ch.udef.get(args[3])) |uv| {
+        const key = args[3];
+        if (std.mem.eql(u8, key, "chanmode")) return interp.allocator.dupe(u8, ch.chanmode);
+        if (std.mem.eql(u8, key, "idle-kick")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.idle_kick});
+        if (std.mem.eql(u8, key, "stopnethack-mode")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.stopnethack_mode});
+        if (std.mem.eql(u8, key, "revenge-mode")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.revenge_mode});
+        if (std.mem.eql(u8, key, "need-op")) return interp.allocator.dupe(u8, ch.need_op);
+        if (std.mem.eql(u8, key, "need-invite")) return interp.allocator.dupe(u8, ch.need_invite);
+        if (std.mem.eql(u8, key, "need-key")) return interp.allocator.dupe(u8, ch.need_key);
+        if (std.mem.eql(u8, key, "need-unban")) return interp.allocator.dupe(u8, ch.need_unban);
+        if (std.mem.eql(u8, key, "need-limit")) return interp.allocator.dupe(u8, ch.need_limit);
+        if (std.mem.eql(u8, key, "flood-chan")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.chan.count, ch.floods.chan.seconds });
+        if (std.mem.eql(u8, key, "flood-ctcp")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.ctcp.count, ch.floods.ctcp.seconds });
+        if (std.mem.eql(u8, key, "flood-join")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.join.count, ch.floods.join.seconds });
+        if (std.mem.eql(u8, key, "flood-kick")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.kick.count, ch.floods.kick.seconds });
+        if (std.mem.eql(u8, key, "flood-deop")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.deop.count, ch.floods.deop.seconds });
+        if (std.mem.eql(u8, key, "flood-nick")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.floods.nick.count, ch.floods.nick.seconds });
+        if (std.mem.eql(u8, key, "aop-delay")) return std.fmt.allocPrint(interp.allocator, "{d}:{d}", .{ ch.aop_min, ch.aop_max });
+        if (std.mem.eql(u8, key, "ban-type")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.ban_type});
+        if (std.mem.eql(u8, key, "ban-time")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.ban_time});
+        if (std.mem.eql(u8, key, "exempt-time")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.exempt_time});
+        if (std.mem.eql(u8, key, "invite-time")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.invite_time});
+        if (std.mem.eql(u8, key, "msg-rate")) return std.fmt.allocPrint(interp.allocator, "{d}", .{ch.msg_rate});
+        if (ch.flags.getByName(key)) |b| return interp.allocator.dupe(u8, if (b) "1" else "0");
+        if (ch.udef.get(key)) |uv| {
             return switch (uv) {
                 .flag => |b| interp.allocator.dupe(u8, if (b) "1" else "0"),
                 .int => |n| std.fmt.allocPrint(interp.allocator, "{d}", .{n}),
                 .str => |s| interp.allocator.dupe(u8, s),
+            };
+        }
+        if (engine.udef_defs.get(key)) |ukind| {
+            return switch (ukind) {
+                .flag, .int => interp.allocator.dupe(u8, "0"),
+                .str => interp.allocator.dupe(u8, ""),
             };
         }
         return interp.allocator.dupe(u8, "");
@@ -261,17 +477,169 @@ fn tclChannel(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) t
     return interp.allocator.dupe(u8, "");
 }
 
+fn parseUdefKind(s: []const u8) ?UdefKind {
+    if (std.mem.eql(u8, s, "flag")) return .flag;
+    if (std.mem.eql(u8, s, "int")) return .int;
+    if (std.mem.eql(u8, s, "str")) return .str;
+    return null;
+}
+
 fn tclSetUdef(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
     const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
     if (args.len != 3) return interp.fail("wrong # args: should be \"setudef flag|int|str name\"", .{});
-    const kind: UdefKind = if (std.mem.eql(u8, args[1], "flag"))
-        .flag
-    else if (std.mem.eql(u8, args[1], "int"))
-        .int
-    else
-        .str;
+    const kind = parseUdefKind(args[1]) orelse return interp.fail("invalid udef type \"{s}\": must be flag, int, or str", .{args[1]});
     if (!engine.udef_defs.contains(args[2])) {
         try engine.udef_defs.put(engine.allocator, try engine.allocator.dupe(u8, args[2]), kind);
+    }
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclRenUdef(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len != 4) return interp.fail("wrong # args: should be \"renudef flag|int|str oldname newname\"", .{});
+    const kind = parseUdefKind(args[1]) orelse return interp.fail("invalid udef type \"{s}\"", .{args[1]});
+    if (engine.udef_defs.fetchRemove(args[2])) |kv| {
+        engine.allocator.free(kv.key);
+        if (!engine.udef_defs.contains(args[3])) {
+            try engine.udef_defs.put(engine.allocator, try engine.allocator.dupe(u8, args[3]), kind);
+        }
+        for (engine.bot.channels.channels.items) |ch| {
+            if (ch.udef.fetchRemove(args[2])) |ckv| {
+                ch.allocator.free(ckv.key);
+                const kdup = try ch.allocator.dupe(u8, args[3]);
+                try ch.udef.put(ch.allocator, kdup, ckv.value);
+            }
+        }
+    }
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclDelUdef(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len != 3) return interp.fail("wrong # args: should be \"deludef flag|int|str name\"", .{});
+    _ = parseUdefKind(args[1]) orelse return interp.fail("invalid udef type \"{s}\"", .{args[1]});
+    if (engine.udef_defs.fetchRemove(args[2])) |kv| {
+        engine.allocator.free(kv.key);
+        for (engine.bot.channels.channels.items) |ch| {
+            if (ch.udef.fetchRemove(args[2])) |ckv| {
+                ch.allocator.free(ckv.key);
+                var val = ckv.value;
+                val.deinit(ch.allocator);
+            }
+        }
+    }
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclGetUdefs(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len > 2) return interp.fail("wrong # args: should be \"getudefs ?flag|int|str?\"", .{});
+    const filter_kind: ?UdefKind = if (args.len == 2)
+        (parseUdefKind(args[1]) orelse return interp.fail("invalid udef type \"{s}\"", .{args[1]}))
+    else
+        null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(interp.allocator);
+    var it = engine.udef_defs.iterator();
+    while (it.next()) |e| {
+        if (filter_kind) |fk| {
+            if (e.value_ptr.* != fk) continue;
+        }
+        if (out.items.len > 0) try out.append(interp.allocator, ' ');
+        try egg_api.appendTclListElem(&out, interp.allocator, e.key_ptr.*);
+    }
+    return out.toOwnedSlice(interp.allocator);
+}
+
+fn tclDnsLookup(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len < 3) return interp.fail("wrong # args: should be \"dnslookup ip-or-host callback ?arg ...?\"", .{});
+    const target = args[1];
+    const cb_proc = args[2];
+    const extra = args[3..];
+
+    var ipbuf: [64]u8 = undefined;
+    var ip_str: []const u8 = target;
+    var host_str: []const u8 = target;
+    var status_str: []const u8 = "0";
+    var owned_host: ?[]u8 = null;
+    defer if (owned_host) |h| interp.allocator.free(h);
+
+    if (core.cidr.IpAddr.parse(target)) |ip| {
+        if (engine.bot.hooks.mod_hook_fn) |mf| mf(engine.bot.hooks.mod_ctx, 112); // HOOK_DNS_HOSTBYIP
+        ip_str = ip.format(&ipbuf) catch target;
+        if (net.dns.resolvePtrSync(interp.allocator, ip) catch null) |ptr| {
+            owned_host = ptr;
+            host_str = ptr;
+            status_str = "1";
+        } else {
+            host_str = ip_str;
+            status_str = "1";
+        }
+    } else {
+        if (engine.bot.hooks.mod_hook_fn) |mf| mf(engine.bot.hooks.mod_ctx, 113); // HOOK_DNS_IPBYHOST
+        if (net.dns.resolveHostSync(interp.allocator, target, engine.bot.config.network.prefer_ipv6) catch null) |ip| {
+            ip_str = ip.format(&ipbuf) catch target;
+            status_str = "1";
+        } else {
+            ip_str = "0.0.0.0";
+            status_str = "0";
+        }
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(interp.allocator);
+    try argv.append(interp.allocator, cb_proc);
+    try argv.append(interp.allocator, ip_str);
+    try argv.append(interp.allocator, host_str);
+    try argv.append(interp.allocator, status_str);
+    for (extra) |a| try argv.append(interp.allocator, a);
+
+    const out = try interp.invoke(argv.items);
+    interp.allocator.free(out);
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclLoadHelp(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len != 2) return interp.fail("wrong # args: should be \"loadhelp helpfile\"", .{});
+    for (engine.bot.help_files.items) |h| {
+        if (std.mem.eql(u8, h, args[1])) return interp.allocator.dupe(u8, "");
+    }
+    try engine.bot.help_files.append(engine.bot.allocator, try engine.bot.allocator.dupe(u8, args[1]));
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclUnloadHelp(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len != 2) return interp.fail("wrong # args: should be \"unloadhelp helpfile\"", .{});
+    var i: usize = 0;
+    while (i < engine.bot.help_files.items.len) {
+        if (std.mem.eql(u8, engine.bot.help_files.items[i], args[1])) {
+            engine.bot.allocator.free(engine.bot.help_files.orderedRemove(i));
+        } else i += 1;
+    }
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclAddLang(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len < 2) return interp.fail("wrong # args: should be \"{s} lang\"", .{args[0]});
+    for (engine.bot.languages.items) |l| {
+        if (std.ascii.eqlIgnoreCase(l, args[1])) return interp.allocator.dupe(u8, "");
+    }
+    try engine.bot.languages.append(engine.bot.allocator, try engine.bot.allocator.dupe(u8, args[1]));
+    return interp.allocator.dupe(u8, "");
+}
+
+fn tclDelLang(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
+    const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
+    if (args.len != 2) return interp.fail("wrong # args: should be \"dellangsection lang\"", .{});
+    var i: usize = 0;
+    while (i < engine.bot.languages.items.len) {
+        if (std.ascii.eqlIgnoreCase(engine.bot.languages.items[i], args[1])) {
+            engine.bot.allocator.free(engine.bot.languages.orderedRemove(i));
+        } else i += 1;
     }
     return interp.allocator.dupe(u8, "");
 }
@@ -301,16 +669,11 @@ fn tclUnloadModule(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const 
     return eggApiTrampoline(interp, ctx, args);
 }
 
-fn tclNoop(interp: *tcl.Interp, _: ?*anyopaque, _: []const []const u8) tcl.EvalError![]u8 {
-    return interp.allocator.dupe(u8, "");
-}
-
 // ---------------------------------------------------------------------------
 // Tests (including real shipped Eggdrop Tcl scripts!)
 // ---------------------------------------------------------------------------
 
 const config_mod = @import("../config/root.zig");
-const net = @import("../net/root.zig");
 
 fn makeTestContext(allocator: std.mem.Allocator) !struct {
     cfg: config_mod.config.EggConfig,
@@ -580,9 +943,121 @@ test "TclEngine loads and runs Tcl scripts downloaded from eggheads.org/scripts/
     defer a.free(mh);
     try std.testing.expectEqualStrings("*!*@user123.users.quakenet.org", mh);
 
-    // External-C-package scripts (`package require http` / `tdom`) fail cleanly with TclError
+    // Scripts using pure-Zig `package require http` load cleanly in Zigdrop
     if (store.backend.fileExists("../scripts/eggheads-site/IpBL.tcl")) {
-        try std.testing.expectError(error.TclError, eng.sourceFile("../scripts/eggheads-site/IpBL.tcl"));
-        try std.testing.expect(std.mem.indexOf(u8, eng.interp.result, "can't find package http") != null);
+        const ipbl_r = try eng.sourceFile("../scripts/eggheads-site/IpBL.tcl");
+        a.free(ipbl_r);
     }
+
+    // Verify Tcl 9.1 monotonic tcl::timer coexists with Eggdrop's IRC `timer`, and auto-detected Tcl 8 scripts were recorded.
+    const coex = try eng.eval(
+        \\set t0 [tcl::timer now]
+        \\set eid [timer 5 {putlog "hello"}]
+        \\killtimer $eid
+        \\set d [tcl::compat detected]
+        \\set m_arb [dict get [dict get $d "../scripts/eggheads-site/arbchanmodes.tcl"] mode]
+        \\set m_lst [dict get [dict get $d "../scripts/eggheads-site/listmode.tcl"] mode]
+        \\set m_mhf [dict get [dict get $d "../scripts/eggheads-site/maskhost-fix.tcl"] mode]
+        \\list [info tclversion] [expr {[tcl::timer elapsed $t0] >= 0}] $m_arb $m_lst $m_mhf
+    );
+    defer a.free(coex);
+    try std.testing.expectEqualStrings("9.1 1 tcl8 tcl8 tcl8", coex);
+}
+
+test "TclEngine channel info, renudef/deludef/getudefs, dnslookup/dnsdot, dumpfile, live queries, loadhelp/addlang" {
+    const a = std.testing.allocator;
+    var ctx = try makeTestContext(a);
+    defer ctx.deinit();
+
+    var bot = try egg_api.BotState.init(a, &ctx.cfg, &ctx.users, &ctx.chans, &ctx.timers, &ctx.logger, &ctx.binds, &ctx.traffic);
+    defer bot.deinit();
+    bot.now_override_s = 1_700_000_000;
+
+    try bot.addLiveMember("#zig", .{
+        .nick = "Alice",
+        .userhost = "~a@h",
+        .handle = "AliceH",
+        .account = "alice_acct",
+        .op = true,
+        .joined_at = 1_699_999_000,
+        .lastmsg_at = 1_699_999_700,
+    });
+
+    const eng = try TclEngine.init(a, &bot);
+    defer eng.deinit();
+
+    // Create a temporary text banner file under `.zig-cache`
+    try store.backend.atomicWriteFile(a, ".zig-cache/test_motd.txt", "Hello %B!", 0o644);
+    defer store.backend.deleteFileIfExists(a, ".zig-cache/test_motd.txt");
+    a.free(bot.config.paths.text_path);
+    bot.config.paths.text_path = try a.dupe(u8, ".zig-cache");
+
+    const script =
+        \\setudef flag customflag
+        \\setudef int customnum
+        \\channel add #zig { +bitch +protectfriends +customflag customnum 42 }
+        \\renudef int customnum renamednum
+        \\set u_all [getudefs]
+        \\set c_info [channel info #zig]
+        \\set g_bitch [channel get #zig bitch]
+        \\set g_pf [channel get #zig protectfriends]
+        \\set g_cf [channel get #zig customflag]
+        \\set g_rn [channel get #zig renamednum]
+        \\deludef flag customflag
+        \\loadhelp cmds.help
+        \\addlang english
+        \\proc dns_cb {ip host ok arg} { global dns_res; set dns_res "$ip:$host:$ok:$arg" }
+        \\dnslookup 127.0.0.1 dns_cb tag1
+        \\set dd [dnsdot 192.0.2.55]
+        \\set df [dumpfile 7 test_motd.txt]
+        \\newchanban #zig *!*@spam.net Admin spam
+        \\set cb [llength [chanbans #zig]]
+        \\set iscb [ischanban *!*@spam.net #zig]
+        \\set idle [getchanidle Alice #zig]
+        \\set joined [getchanjoin Alice #zig]
+        \\set a2n [account2nicks alice_acct #zig]
+        \\set h2n [hand2nicks AliceH #zig]
+        \\ircxprop #zig TOPIC "Welcome"
+        \\list $g_bitch $g_pf $g_cf $g_rn [expr {[string first "+protectfriends" $c_info] >= 0}] $dns_res $dd $df $cb $iscb $idle $joined $a2n $h2n
+    ;
+    const res = try eng.eval(script);
+    defer a.free(res);
+    try std.testing.expectEqualStrings("1 1 1 42 1 127.0.0.1:127.0.0.1:1:tag1 192.0.2.55 1 1 1 5 1699999000 Alice Alice", res);
+    try std.testing.expectEqual(@as(usize, 1), bot.help_files.items.len);
+    try std.testing.expectEqual(@as(usize, 1), bot.languages.items.len);
+    try std.testing.expect(bot.dcc_out_log.items.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, bot.dcc_out_log.items[0], "Hello Zigdrop!") != null);
+}
+
+test "TclEngine dnslookup dispatches HOOK_DNS_HOSTBYIP (112) and HOOK_DNS_IPBYHOST (113)" {
+    const a = std.testing.allocator;
+    var ctx = try makeTestContext(a);
+    defer ctx.deinit();
+
+    var bot = try egg_api.BotState.init(a, &ctx.cfg, &ctx.users, &ctx.chans, &ctx.timers, &ctx.logger, &ctx.binds, &ctx.traffic);
+    defer bot.deinit();
+
+    const DnsProbe = struct {
+        var h_ip: usize = 0;
+        var h_host: usize = 0;
+        fn onModHook(_: ?*anyopaque, hook_id: u8) void {
+            if (hook_id == 112) h_ip += 1;
+            if (hook_id == 113) h_host += 1;
+        }
+    };
+    DnsProbe.h_ip = 0;
+    DnsProbe.h_host = 0;
+    bot.hooks.mod_hook_fn = DnsProbe.onModHook;
+
+    var eng = try TclEngine.init(a, &bot);
+    defer eng.deinit();
+
+    const r = try eng.eval(
+        \\proc cb {ip host ok} {}
+        \\dnslookup 127.0.0.1 cb
+        \\dnslookup localhost cb
+    );
+    defer a.free(r);
+    try std.testing.expectEqual(@as(usize, 1), DnsProbe.h_ip);
+    try std.testing.expectEqual(@as(usize, 1), DnsProbe.h_host);
 }

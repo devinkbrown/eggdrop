@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const core = @import("../core/root.zig");
+const net = @import("../net/root.zig");
+const store = @import("../store/root.zig");
 const script = @import("../script/root.zig");
 const botnet = @import("../botnet/root.zig");
 const reg = @import("registry.zig");
@@ -21,9 +23,166 @@ pub const EGG_CORE_MAJOR: c_int = 110;
 pub const EGG_CORE_MINOR: c_int = 1;
 
 pub const CBuiltinFn = *const fn (?*anyopaque, c_int, ?[*:0]u8) callconv(.c) c_int;
+pub const CTclCmdFn = *const fn (?*anyopaque, ?*CTclInterp, c_int, ?[*]?[*:0]const u8) callconv(.c) c_int;
 pub const CStartFn = *const fn (*const [GLOBAL_TABLE_LEN]?*const anyopaque) callconv(.c) ?[*:0]const u8;
 pub const CHookFn = *const fn () callconv(.c) void;
+pub const CTimerFn = *const fn () callconv(.c) c_int;
 pub const CModuleFunc = ?*const anyopaque;
+
+var empty_interp_str: [1:0]u8 = .{0};
+
+pub const CTclInterp = extern struct {
+    result: [*:0]u8 = @ptrCast(&empty_interp_str),
+    freeProc: ?*const anyopaque = null,
+    errorLine: c_int = 0,
+    ctx: ?*CompatContext = null,
+    allocator_ptr: ?*const std.mem.Allocator = null,
+    owned_buf: ?[*]u8 = null,
+    owned_len: usize = 0,
+    owned_cap: usize = 0,
+
+    pub fn init(allocator: *const std.mem.Allocator, ctx: ?*CompatContext) CTclInterp {
+        return .{
+            .ctx = ctx,
+            .allocator_ptr = allocator,
+        };
+    }
+
+    pub fn deinit(self: *CTclInterp) void {
+        if (self.owned_buf) |bp| {
+            if (self.allocator_ptr) |ap| {
+                ap.free(bp[0..self.owned_cap]);
+            }
+        }
+        self.owned_buf = null;
+        self.owned_len = 0;
+        self.owned_cap = 0;
+        self.result = @ptrCast(&empty_interp_str);
+    }
+
+    pub fn setSlice(self: *CTclInterp, text: []const u8) void {
+        self.owned_len = 0;
+        self.appendSlice(text);
+    }
+
+    pub fn appendSlice(self: *CTclInterp, text: []const u8) void {
+        const ap = self.allocator_ptr orelse return;
+        const need = self.owned_len + text.len + 1;
+        if (need > self.owned_cap) {
+            const new_cap = @max(need, @max(self.owned_cap * 2, 128));
+            const new_buf = ap.alloc(u8, new_cap) catch return;
+            if (self.owned_buf) |old_bp| {
+                if (self.owned_len > 0) @memcpy(new_buf[0..self.owned_len], old_bp[0..self.owned_len]);
+                ap.free(old_bp[0..self.owned_cap]);
+            }
+            self.owned_buf = new_buf.ptr;
+            self.owned_cap = new_cap;
+        }
+        const bp = self.owned_buf.?;
+        if (text.len > 0) @memcpy(bp[self.owned_len .. self.owned_len + text.len], text);
+        self.owned_len += text.len;
+        bp[self.owned_len] = 0;
+        self.result = @ptrCast(bp);
+    }
+
+    pub fn resultSlice(self: *const CTclInterp) []const u8 {
+        return std.mem.span(self.result);
+    }
+};
+
+pub const CompatTclCmd = struct {
+    name: []u8,
+    name_z: [*:0]u8,
+    c_fn: CTclCmdFn,
+    ctx: *CompatContext,
+
+    pub fn deinit(self: *CompatTclCmd, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        const sp = std.mem.span(self.name_z);
+        allocator.free(self.name_z[0 .. sp.len + 1]);
+    }
+};
+
+export fn Tcl_SetResult(irp_ptr: ?*CTclInterp, res: ?[*:0]u8, free_proc: ?*const anyopaque) callconv(.c) void {
+    const irp = irp_ptr orelse return;
+    _ = free_proc;
+    if (res) |rp| {
+        irp.setSlice(std.mem.span(rp));
+    } else {
+        irp.setSlice("");
+    }
+}
+
+export fn Tcl_ResetResult(irp_ptr: ?*CTclInterp) callconv(.c) void {
+    const irp = irp_ptr orelse return;
+    irp.setSlice("");
+    irp.errorLine = 0;
+}
+
+export fn Tcl_GetStringResult(irp_ptr: ?*const CTclInterp) callconv(.c) [*:0]const u8 {
+    const irp = irp_ptr orelse return @ptrCast(&empty_interp_str);
+    return irp.result;
+}
+
+export fn Tcl_AppendResult(irp_ptr: ?*CTclInterp, ...) callconv(.c) void {
+    const irp = irp_ptr orelse return;
+    var va = @cVaStart();
+    defer @cVaEnd(&va);
+    while (true) {
+        const seg = @cVaArg(&va, ?[*:0]const u8) orelse break;
+        irp.appendSlice(std.mem.span(seg));
+    }
+}
+
+export fn Tcl_AppendElement(irp_ptr: ?*CTclInterp, elem_ptr: ?[*:0]const u8) callconv(.c) void {
+    const irp = irp_ptr orelse return;
+    const elem = if (elem_ptr) |ep| std.mem.span(ep) else "";
+    if (irp.resultSlice().len > 0) irp.appendSlice(" ");
+    const needs_braces = elem.len == 0 or std.mem.indexOfAny(u8, elem, " \t\r\n\"$") != null;
+    if (needs_braces) {
+        irp.appendSlice("{");
+        irp.appendSlice(elem);
+        irp.appendSlice("}");
+    } else {
+        irp.appendSlice(elem);
+    }
+}
+
+export fn Tcl_Eval(irp_ptr: ?*CTclInterp, code_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const irp = irp_ptr orelse return 1;
+    const ctx = irp.ctx orelse active_compat orelse return 1;
+    const code = if (code_ptr) |p| std.mem.span(p) else return 1;
+    const hook = ctx.mgr.bot.hooks.eval_script_fn orelse return 1;
+    const out = hook(ctx.mgr.bot.hooks.ctx, ctx.allocator, code) catch |err| {
+        irp.setSlice(@errorName(err));
+        return 1;
+    };
+    defer ctx.allocator.free(out);
+    irp.setSlice(out);
+    return 0;
+}
+
+var c_tcl_var_buf: [1024]u8 = undefined;
+export fn Tcl_SetVar(irp_ptr: ?*CTclInterp, name_ptr: ?[*:0]const u8, val_ptr: ?[*:0]const u8, _: c_int) callconv(.c) ?[*:0]const u8 {
+    const ctx = (if (irp_ptr) |ip| ip.ctx else null) orelse active_compat orelse return null;
+    const n = if (name_ptr) |p| std.mem.span(p) else return null;
+    const v = if (val_ptr) |p| std.mem.span(p) else "";
+    ctx.mgr.bot.setVar(n, v) catch return null;
+    const len = @min(v.len, c_tcl_var_buf.len - 1);
+    @memcpy(c_tcl_var_buf[0..len], v[0..len]);
+    c_tcl_var_buf[len] = 0;
+    return @ptrCast(&c_tcl_var_buf);
+}
+
+export fn Tcl_GetVar(irp_ptr: ?*CTclInterp, name_ptr: ?[*:0]const u8, _: c_int) callconv(.c) ?[*:0]const u8 {
+    const ctx = (if (irp_ptr) |ip| ip.ctx else null) orelse active_compat orelse return null;
+    const n = if (name_ptr) |p| std.mem.span(p) else return null;
+    const v = ctx.mgr.bot.getVar(n) orelse return null;
+    const len = @min(v.len, c_tcl_var_buf.len - 1);
+    @memcpy(c_tcl_var_buf[0..len], v[0..len]);
+    c_tcl_var_buf[len] = 0;
+    return @ptrCast(&c_tcl_var_buf);
+}
 
 pub const CmdEntry = extern struct {
     name: ?[*:0]const u8,
@@ -120,6 +279,7 @@ pub const CompatContext = struct {
     mgr: *reg.ModuleManager,
     allocs: std.AutoHashMapUnmanaged(usize, usize) = .{},
     builtins: std.ArrayList(*CompatBuiltin) = .empty,
+    tcl_cmds: std.ArrayList(*CompatTclCmd) = .empty,
     hooks: std.ArrayList(CompatHook) = .empty,
     dyn_tables: std.ArrayList([*:0]u8) = .empty,
     last_registered_table: ?[*]const ?*const anyopaque = null,
@@ -139,6 +299,15 @@ pub const CompatContext = struct {
             self.mgr.hooks.delHook(h.hook_id, cHookTrampoline);
         }
         self.hooks.deinit(self.allocator);
+
+        for (self.tcl_cmds.items) |tc| {
+            if (self.mgr.bot.hooks.rem_script_cmd_fn) |rf| {
+                rf(self.mgr.bot.hooks.script_ctx orelse self.mgr.bot.hooks.ctx, tc.name);
+            }
+            tc.deinit(self.allocator);
+            self.allocator.destroy(tc);
+        }
+        self.tcl_cmds.deinit(self.allocator);
 
         for (self.builtins.items) |b| {
             _ = self.mgr.bot.binds.unbind(b.table, b.cmd_name, b.bind_proc);
@@ -403,6 +572,19 @@ export fn c_module_depend(modname_ptr: ?[*:0]const u8, dep_ptr: ?[*:0]const u8, 
     return dep_mod.c_table orelse &builtin_dummy_table;
 }
 
+export fn c_module_rename(old_ptr: ?[*:0]const u8, new_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const old_n = if (old_ptr) |p| std.mem.span(p) else return 0;
+    const new_n = if (new_ptr) |p| std.mem.span(p) else return 0;
+    if (old_n.len == 0 or new_n.len == 0) return 0;
+    if (ctx.mgr.findModule(new_n) != null) return 0;
+    const m = ctx.mgr.findModule(old_n) orelse return 0;
+    const dup = ctx.mgr.allocator.dupe(u8, new_n) catch return 0;
+    ctx.mgr.allocator.free(m.name);
+    m.name = dup;
+    return 1;
+}
+
 export fn c_module_undepend(modname_ptr: ?[*:0]const u8) callconv(.c) c_int {
     const ctx = active_compat orelse return 0;
     const mn = if (modname_ptr) |p| std.mem.span(p) else return 0;
@@ -561,8 +743,103 @@ export fn c_rem_builtins(table_handle: ?*const anyopaque, entries_ptr: ?[*]const
     return 1;
 }
 
-export fn c_add_tcl_commands(_: ?[*]const TclCmdEntry) callconv(.c) void {}
-export fn c_rem_tcl_commands(_: ?[*]const TclCmdEntry) callconv(.c) void {}
+fn cTclCmdTrampoline(
+    cmd_ctx: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    args: []const script.egg_api.EggValue,
+) anyerror!script.egg_api.EggValue {
+    const tc: *CompatTclCmd = @ptrCast(@alignCast(cmd_ctx.?));
+    var argv = try allocator.alloc(?[*:0]const u8, args.len + 1);
+    defer allocator.free(argv);
+    var allocated = try allocator.alloc([]u8, args.len);
+    defer {
+        for (allocated) |s| {
+            if (s.len > 0) allocator.free(s);
+        }
+        allocator.free(allocated);
+    }
+    @memset(allocated, &.{});
+
+    argv[0] = tc.name_z;
+    for (args, 0..) |arg, idx| {
+        const str = try arg.toStringAlloc(allocator);
+        defer allocator.free(str);
+        const z = try allocator.allocSentinel(u8, str.len, 0);
+        @memcpy(z[0..str.len], str);
+        allocated[idx] = z[0 .. str.len + 1];
+        argv[idx + 1] = z.ptr;
+    }
+
+    var irp = CTclInterp.init(&allocator, tc.ctx);
+    defer irp.deinit();
+
+    const prev = active_compat;
+    active_compat = tc.ctx;
+    defer active_compat = prev;
+
+    const rc = tc.c_fn(null, &irp, @intCast(argv.len), argv.ptr);
+    if (rc != 0) {
+        return error.TclCommandFailed;
+    }
+    return script.egg_api.EggValue.cloneStr(allocator, irp.resultSlice());
+}
+
+export fn c_add_tcl_commands(entries_ptr: ?[*]const TclCmdEntry) callconv(.c) void {
+    const ctx = active_compat orelse return;
+    const entries = entries_ptr orelse return;
+    const add_fn = ctx.mgr.bot.hooks.add_script_cmd_fn orelse return;
+
+    var i: usize = 0;
+    while (entries[i].name != null) : (i += 1) {
+        const cname = std.mem.span(entries[i].name.?);
+        const fn_ptr: CTclCmdFn = @ptrCast(@alignCast(entries[i].func orelse continue));
+
+        const tc = ctx.allocator.create(CompatTclCmd) catch continue;
+        const name_z = ctx.allocator.allocSentinel(u8, cname.len, 0) catch {
+            ctx.allocator.destroy(tc);
+            continue;
+        };
+        @memcpy(name_z[0..cname.len], cname);
+        tc.* = .{
+            .name = ctx.allocator.dupe(u8, cname) catch {
+                ctx.allocator.free(name_z[0 .. cname.len + 1]);
+                ctx.allocator.destroy(tc);
+                continue;
+            },
+            .name_z = name_z.ptr,
+            .c_fn = fn_ptr,
+            .ctx = ctx,
+        };
+        ctx.tcl_cmds.append(ctx.allocator, tc) catch {
+            tc.deinit(ctx.allocator);
+            ctx.allocator.destroy(tc);
+            continue;
+        };
+        add_fn(ctx.mgr.bot.hooks.script_ctx orelse ctx.mgr.bot.hooks.ctx, tc.name, cTclCmdTrampoline, tc) catch {};
+    }
+}
+
+export fn c_rem_tcl_commands(entries_ptr: ?[*]const TclCmdEntry) callconv(.c) void {
+    const ctx = active_compat orelse return;
+    const entries = entries_ptr orelse return;
+
+    var i: usize = 0;
+    while (entries[i].name != null) : (i += 1) {
+        const cname = std.mem.span(entries[i].name.?);
+        var ti: usize = 0;
+        while (ti < ctx.tcl_cmds.items.len) {
+            const tc = ctx.tcl_cmds.items[ti];
+            if (std.ascii.eqlIgnoreCase(tc.name, cname)) {
+                if (ctx.mgr.bot.hooks.rem_script_cmd_fn) |rf| {
+                    rf(ctx.mgr.bot.hooks.script_ctx orelse ctx.mgr.bot.hooks.ctx, tc.name);
+                }
+                _ = ctx.tcl_cmds.orderedRemove(ti);
+                tc.deinit(ctx.allocator);
+                ctx.allocator.destroy(tc);
+            } else ti += 1;
+        }
+    }
+}
 
 export fn c_add_tcl_ints(entries_ptr: ?[*]const TclIntEntry) callconv(.c) void {
     const ctx = active_compat orelse return;
@@ -671,6 +948,223 @@ export fn c_deluser(handle_ptr: ?[*:0]const u8) callconv(.c) c_int {
     const h = if (handle_ptr) |p| std.mem.span(p) else return 0;
     return if (ctx.mgr.bot.users.delUser(h)) 1 else 0;
 }
+
+export fn c_adduser(_: ?*anyopaque, handle_ptr: ?[*:0]const u8, host_ptr: ?[*:0]const u8, pass_ptr: ?[*:0]const u8, flags_val: c_int) callconv(.c) ?*anyopaque {
+    const ctx = active_compat orelse return null;
+    const h = if (handle_ptr) |p| std.mem.span(p) else return null;
+    const mask: ?[]const u8 = if (host_ptr) |hp| blk: {
+        const sp = std.mem.span(hp);
+        break :blk if (sp.len > 0 and !std.mem.eql(u8, sp, "-")) sp else null;
+    } else null;
+    const u = ctx.mgr.bot.users.addUser(h, mask, @bitCast(flags_val)) catch return null;
+    if (pass_ptr) |pp| {
+        const pw = std.mem.span(pp);
+        if (pw.len > 0 and !std.mem.eql(u8, pw, "-")) {
+            ctx.mgr.bot.users.setPassword(u, pw, .sha256, 1000) catch {};
+        }
+    }
+    return @ptrCast(u);
+}
+
+export fn c_addhost_by_handle(handle_ptr: ?[*:0]const u8, host_ptr: ?[*:0]const u8) callconv(.c) void {
+    const ctx = active_compat orelse return;
+    const h = if (handle_ptr) |p| std.mem.span(p) else return;
+    const mask = if (host_ptr) |p| std.mem.span(p) else return;
+    const u = ctx.mgr.bot.users.getByHandle(h) orelse return;
+    _ = u.addHost(mask) catch {};
+}
+
+export fn c_delhost_by_handle(handle_ptr: ?[*:0]const u8, host_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const h = if (handle_ptr) |p| std.mem.span(p) else return 0;
+    const mask = if (host_ptr) |p| std.mem.span(p) else return 0;
+    const u = ctx.mgr.bot.users.getByHandle(h) orelse return 0;
+    return if (u.delHost(mask)) 1 else 0;
+}
+
+export fn c_get_user_by_handle(_: ?*anyopaque, handle_ptr: ?[*:0]const u8) callconv(.c) ?*anyopaque {
+    const ctx = active_compat orelse return null;
+    const h = if (handle_ptr) |p| std.mem.span(p) else return null;
+    const u = ctx.mgr.bot.users.getByHandle(h) orelse return null;
+    return @ptrCast(u);
+}
+
+export fn c_get_user_by_host(host_ptr: ?[*:0]const u8) callconv(.c) ?*anyopaque {
+    const ctx = active_compat orelse return null;
+    const host = if (host_ptr) |p| std.mem.span(p) else return null;
+    const u = ctx.mgr.bot.users.getByHost(host) orelse return null;
+    return @ptrCast(u);
+}
+
+export fn c_change_handle(u_ptr: ?*anyopaque, newh_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const u: *store.userdb.UserRec = @ptrCast(@alignCast(u_ptr orelse return 0));
+    const nh = if (newh_ptr) |p| std.mem.span(p) else return 0;
+    const ok = ctx.mgr.bot.users.changeHandle(u.handle, nh) catch return 0;
+    return if (ok) 1 else 0;
+}
+
+export fn c_get_user_flagrec(u_ptr: ?*anyopaque, fr_ptr: ?*FlagRecordC, chname_ptr: ?[*:0]const u8) callconv(.c) void {
+    const fr_out = fr_ptr orelse return;
+    const u_opaque = u_ptr orelse {
+        fr_out.* = FlagRecordC.fromZig(.{});
+        return;
+    };
+    const u: *const store.userdb.UserRec = @ptrCast(@alignCast(u_opaque));
+    const ch_opt: ?[]const u8 = if (chname_ptr) |cp| std.mem.span(cp) else null;
+    var fr = u.getFlagRecord(ch_opt);
+    fr.match = core.flags.FR_GLOBAL | if (ch_opt != null) core.flags.FR_CHAN else 0;
+    fr_out.* = FlagRecordC.fromZig(fr);
+}
+
+export fn c_set_user_flagrec(u_ptr: ?*anyopaque, fr_ptr: ?*const FlagRecordC, chname_ptr: ?[*:0]const u8) callconv(.c) void {
+    const u: *store.userdb.UserRec = @ptrCast(@alignCast(u_ptr orelse return));
+    const fr_in = (fr_ptr orelse return).toZig();
+    if ((fr_in.match & core.flags.FR_GLOBAL) != 0) {
+        u.flags = core.flags.sanityCheck(fr_in.global);
+    }
+    if ((fr_in.match & core.flags.FR_CHAN) != 0) {
+        if (chname_ptr) |cp| {
+            const cr = u.getOrAddChanRec(std.mem.span(cp)) catch return;
+            cr.flags = fr_in.chan;
+        }
+    }
+}
+
+export fn c_findchan(name_ptr: ?[*:0]const u8) callconv(.c) ?*anyopaque {
+    const ctx = active_compat orelse return null;
+    const n = if (name_ptr) |p| std.mem.span(p) else return null;
+    for (ctx.mgr.bot.channels.channels.items) |ch| {
+        if (core.rfc1459.eql(ch.name, n) or core.rfc1459.eql(ch.dname, n)) return @ptrCast(ch);
+    }
+    return null;
+}
+
+export fn c_findchan_by_dname(dname_ptr: ?[*:0]const u8) callconv(.c) ?*anyopaque {
+    const ctx = active_compat orelse return null;
+    const dn = if (dname_ptr) |p| std.mem.span(p) else return null;
+    const ch = ctx.mgr.bot.channels.findByDname(dn) orelse return null;
+    return @ptrCast(ch);
+}
+
+export fn c_u_addban(ch_ptr: ?*anyopaque, ban_ptr: ?[*:0]const u8, from_ptr: ?[*:0]const u8, note_ptr: ?[*:0]const u8, expire: c_long, flags_val: c_int) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const ch: *store.channels.ChannelRecord = @ptrCast(@alignCast(ch_ptr orelse return 0));
+    const ban = if (ban_ptr) |p| std.mem.span(p) else return 0;
+    const from = if (from_ptr) |p| std.mem.span(p) else ctx.mgr.bot.effectiveBotnetNick();
+    const note = if (note_ptr) |p| std.mem.span(p) else "";
+    const now_s = ctx.mgr.bot.nowSeconds();
+    const sticky = (flags_val & 0x01) != 0;
+    ch.bans.add(ban, from, note, @intCast(expire), now_s, now_s, sticky, false) catch return 0;
+    return 1;
+}
+
+export fn c_u_delban(ch_ptr: ?*anyopaque, ban_ptr: ?[*:0]const u8, _: c_int) callconv(.c) c_int {
+    const ch: *store.channels.ChannelRecord = @ptrCast(@alignCast(ch_ptr orelse return 0));
+    const ban = if (ban_ptr) |p| std.mem.span(p) else return 0;
+    return if (ch.bans.remove(ban)) 1 else 0;
+}
+
+export fn c_ischanban(ch_ptr: ?*anyopaque, ban_ptr: ?[*:0]const u8) callconv(.c) c_int {
+    const ch: *store.channels.ChannelRecord = @ptrCast(@alignCast(ch_ptr orelse return 0));
+    const ban = if (ban_ptr) |p| std.mem.span(p) else return 0;
+    for (ch.bans.items.items) |rec| {
+        if (core.rfc1459.eql(rec.mask, ban) or core.match.wildMatch(rec.mask, ban)) return 1;
+    }
+    return 0;
+}
+
+export fn c_tputs(sock_fd: c_int, buf_ptr: ?[*]const u8, len: c_uint) callconv(.c) void {
+    if (sock_fd < 0 or buf_ptr == null or len == 0) return;
+    const fd: std.posix.fd_t = @intCast(sock_fd);
+    const slice = buf_ptr.?[0..@as(usize, len)];
+    _ = std.posix.system.write(fd, slice.ptr, slice.len);
+}
+
+export fn c_killsock(sock_fd: c_int) callconv(.c) void {
+    if (sock_fd < 0) return;
+    net.socket.closeFd(@intCast(sock_fd));
+}
+
+export fn c_open_telnet(in_sock: c_int, host_ptr: ?[*:0]const u8, port: c_int) callconv(.c) c_int {
+    _ = in_sock;
+    const ctx = active_compat orelse return -1;
+    const host = if (host_ptr) |p| std.mem.span(p) else return -1;
+    if (port <= 0 or port > 65535) return -1;
+    const ip = net.dns.resolveHostSync(ctx.allocator, host, ctx.mgr.bot.config.network.prefer_ipv6) catch return -1;
+    const conn = net.socket.connectNonBlocking(ip, @intCast(port), null) catch return -1;
+    if (!conn.connected) {
+        var fds = [_]std.posix.pollfd{.{ .fd = conn.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const rc = std.posix.poll(&fds, 3000) catch {
+            net.socket.closeFd(conn.fd);
+            return -1;
+        };
+        if (rc <= 0) {
+            net.socket.closeFd(conn.fd);
+            return -1;
+        }
+        net.socket.checkConnectComplete(conn.fd) catch {
+            net.socket.closeFd(conn.fd);
+            return -1;
+        };
+    }
+    return @intCast(conn.fd);
+}
+
+fn cTimerTrampoline(ctx_ptr: ?*anyopaque, _: []const u8) void {
+    const f: CTimerFn = @ptrCast(@alignCast(ctx_ptr orelse return));
+    _ = f();
+}
+
+export fn c_timer_create_secs(secs: c_int, name_ptr: ?[*:0]const u8, func_ptr: ?*const anyopaque) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const f: CTimerFn = @ptrCast(@alignCast(func_ptr orelse return 0));
+    const tname: ?[]const u8 = if (name_ptr) |p| std.mem.span(p) else null;
+    const ticks: u64 = @intCast(@max(secs, 1));
+    _ = ctx.mgr.bot.timers.add(.second, ticks, tname orelse "c_timer", 1, tname, ctx.mgr.bot.nowSeconds() * 1000, cTimerTrampoline, @ptrCast(@constCast(f))) catch return 0;
+    return 1;
+}
+
+export fn c_timer_destroy(_: c_int, name_ptr: ?[*:0]const u8, _: ?*const anyopaque) callconv(.c) c_int {
+    const ctx = active_compat orelse return 0;
+    const tname = if (name_ptr) |p| std.mem.span(p) else return 0;
+    return if (ctx.mgr.bot.timers.killUTimer(tname) or ctx.mgr.bot.timers.killTimer(tname)) 1 else 0;
+}
+
+var iptostr_buf: [64]u8 = @splat(0);
+export fn c_iptostr(ip_net_order: u32) callconv(.c) [*:0]const u8 {
+    const b = std.mem.asBytes(&ip_net_order);
+    const s = std.fmt.bufPrint(&iptostr_buf, "{d}.{d}.{d}.{d}\x00", .{ b[0], b[1], b[2], b[3] }) catch "0.0.0.0\x00";
+    _ = s;
+    return @ptrCast(&iptostr_buf);
+}
+
+export fn c_my_htonl(v: u32) callconv(.c) u32 {
+    return std.mem.nativeToBig(u32, v);
+}
+
+export fn c_maskaddr(in_ptr: ?[*:0]const u8, out_ptr: ?[*]u8, mask_type: c_int) callconv(.c) void {
+    const out = out_ptr orelse return;
+    const inp = if (in_ptr) |p| std.mem.span(p) else {
+        out[0] = 0;
+        return;
+    };
+    const alloc = if (active_compat) |ctx| ctx.allocator else std.heap.page_allocator;
+    const m = core.misc.maskAddr(alloc, inp, @intCast(@max(mask_type, 0) & 0x1f)) catch {
+        const n = @min(inp.len, 255);
+        @memcpy(out[0..n], inp[0..n]);
+        out[n] = 0;
+        return;
+    };
+    defer alloc.free(m);
+    const n = @min(m.len, 511);
+    @memcpy(out[0..n], m[0..n]);
+    out[n] = 0;
+}
+
+var c_chanset_head: ?*anyopaque = null;
+var c_userlist_head: ?*anyopaque = null;
+var c_max_dcc: c_int = @intCast(DCC_SHADOW_MAX);
 
 export fn c_break_down_flags(str_ptr: ?[*:0]const u8, plus_ptr: ?*FlagRecordC, minus_ptr: ?*FlagRecordC) callconv(.c) void {
     const s = if (str_ptr) |p| std.mem.span(p) else "";
@@ -859,6 +1353,35 @@ export fn c_dprintf(idx: c_int, fmt_ptr: ?[*:0]const u8, ...) callconv(.c) void 
     }
 }
 
+export fn c_shareout(_: ?*anyopaque, fmt_ptr: ?[*:0]const u8, ...) callconv(.c) void {
+    const ctx = active_compat orelse return;
+    var va = @cVaStart();
+    defer @cVaEnd(&va);
+    var buf: [2048]u8 = undefined;
+    const msg = std.mem.trimEnd(u8, formatCVariadic(&buf, fmt_ptr, &va), "\r\n");
+    if (ctx.mgr.bot.hooks.botnet_call_fn) |bf| {
+        const sarg = script.egg_api.EggValue{ .string = @constCast(msg) };
+        var r = bf(ctx.mgr.bot.hooks.botnet_ctx, ctx.mgr.allocator, "shareout", &.{sarg}) catch script.egg_api.EggValue.none;
+        r.deinit(ctx.mgr.allocator);
+    }
+    ctx.mgr.hooks.callHook(.shareout);
+}
+
+var shareout_fn_ptr: ?*const anyopaque = @ptrCast(&c_shareout);
+
+export fn c_chanout_but(exclude_idx: c_int, chan: c_int, fmt_ptr: ?[*:0]const u8, ...) callconv(.c) void {
+    const ctx = active_compat orelse return;
+    var va = @cVaStart();
+    defer @cVaEnd(&va);
+    var buf: [2048]u8 = undefined;
+    const msg = std.mem.trimEnd(u8, formatCVariadic(&buf, fmt_ptr, &va), "\r\n");
+    if (ctx.mgr.dcc_mgr) |dm| {
+        dm.broadcastPartyline(@intCast(chan), if (exclude_idx >= 0) @as(?i64, @intCast(exclude_idx)) else null, msg) catch {};
+    } else {
+        ctx.mgr.bot.logger.putLogRaw(core.flags.LOG_MISC, "*", msg);
+    }
+}
+
 export fn c_chatout(fmt_ptr: ?[*:0]const u8, ...) callconv(.c) void {
     const ctx = active_compat orelse return;
     var va = @cVaStart();
@@ -1020,6 +1543,7 @@ fn buildGlobalTable() [GLOBAL_TABLE_LEN]?*const anyopaque {
     var t: [GLOBAL_TABLE_LEN]?*const anyopaque = @splat(null);
     t[0] = @ptrCast(&c_mod_malloc);
     t[1] = @ptrCast(&c_mod_free);
+    t[3] = @ptrCast(&c_module_rename);
     t[4] = @ptrCast(&c_module_register);
     t[5] = @ptrCast(&c_module_find);
     t[6] = @ptrCast(&c_module_depend);
@@ -1040,16 +1564,29 @@ fn buildGlobalTable() [GLOBAL_TABLE_LEN]?*const anyopaque {
     t[21] = @ptrCast(&c_int_to_base64);
     t[22] = @ptrCast(&c_int_to_base10);
     t[23] = @ptrCast(&c_simple_sprintf);
+    t[46] = @ptrCast(&c_adduser);
     t[51] = @ptrCast(&c_deluser);
+    t[52] = @ptrCast(&c_addhost_by_handle);
+    t[53] = @ptrCast(&c_delhost_by_handle);
+    t[56] = @ptrCast(&c_get_user_by_handle);
+    t[57] = @ptrCast(&c_get_user_by_host);
+    t[60] = @ptrCast(&c_change_handle);
     t[62] = @ptrCast(&c_count_users);
     t[64] = @ptrCast(&c_break_down_flags);
     t[65] = @ptrCast(&c_build_flags);
     t[66] = @ptrCast(&c_flagrec_eq);
     t[67] = @ptrCast(&c_flagrec_ok);
+    t[68] = @ptrCast(&shareout_fn_ptr);
     t[69] = @ptrCast(&c_dprintf);
     t[70] = @ptrCast(&c_chatout);
+    t[71] = @ptrCast(&c_chanout_but);
+    t[74] = @ptrCast(&c_get_user_flagrec);
+    t[75] = @ptrCast(&c_set_user_flagrec);
     t[88] = @ptrCast(&c_check_tcl_event);
     t[92] = @ptrCast(&c_dcc_ptr);
+    t[93] = @ptrCast(&c_chanset_head);
+    t[94] = @ptrCast(&c_userlist_head);
+    t[100] = @ptrCast(&c_max_dcc);
     t[111] = @ptrCast(&c_dcc_total);
     t[115] = @ptrCast(&c_origbotname);
     t[116] = @ptrCast(&c_botuser);
@@ -1058,11 +1595,19 @@ fn buildGlobalTable() [GLOBAL_TABLE_LEN]?*const anyopaque {
     t[119] = @ptrCast(&c_ver);
     t[122] = @ptrCast(&c_Version);
     t[123] = @ptrCast(&c_botnetnick);
+    t[125] = @ptrCast(&c_tputs);
+    t[126] = @ptrCast(&c_killsock);
     t[129] = @ptrCast(&c_now);
     t[137] = @ptrCast(&c_newsplit);
     t[138] = @ptrCast(&c_splitnick);
     t[139] = @ptrCast(&c_splitc);
+    t[140] = @ptrCast(&c_open_telnet);
+    t[141] = @ptrCast(&c_timer_create_secs);
+    t[142] = @ptrCast(&c_timer_destroy);
+    t[143] = @ptrCast(&c_iptostr);
+    t[144] = @ptrCast(&c_my_htonl);
     t[153] = @ptrCast(&c_wild_match);
+    t[154] = @ptrCast(&c_maskaddr);
     t[162] = @ptrCast(&c_rmspace);
     t[172] = @ptrCast(&c_add_hook);
     t[173] = @ptrCast(&c_del_hook);
@@ -1080,7 +1625,12 @@ fn buildGlobalTable() [GLOBAL_TABLE_LEN]?*const anyopaque {
     t[185] = @ptrCast(&h_disc_ptr);
     t[186] = @ptrCast(&h_away_ptr);
     t[187] = @ptrCast(&h_nkch_ptr);
+    t[189] = @ptrCast(&c_u_addban);
+    t[190] = @ptrCast(&c_u_delban);
+    t[191] = @ptrCast(&c_ischanban);
     t[197] = @ptrCast(&c_putlog);
+    t[205] = @ptrCast(&c_findchan);
+    t[206] = @ptrCast(&c_findchan_by_dname);
     t[211] = @ptrCast(&c_botname);
     t[218] = @ptrCast(&rfc_casecmp_fn_ptr);
     t[219] = @ptrCast(&rfc_ncasecmp_fn_ptr);
@@ -1199,4 +1749,195 @@ pub fn invokeCModuleReport(mgr: *reg.ModuleManager, info: *reg.ModuleInfo, detai
         const rep_fn: *const fn (c_int, c_int) callconv(.c) void = @ptrCast(@alignCast(rep_ptr));
         rep_fn(-1, if (details) 1 else 0);
     }
+}
+
+test "C-ABI c_add_tcl_commands, CTclInterp shim, and UserDB/Channel/Timer global slots" {
+    const a = std.testing.allocator;
+    const cfg_mod = @import("../config/root.zig");
+    var cfg = try cfg_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+    const tcl_eng = try script.tcl_egg.TclEngine.init(a, &bot);
+    defer tcl_eng.deinit();
+
+    var mod_mgr = reg.ModuleManager.init(a, &bot, null);
+    defer mod_mgr.deinit();
+
+    const ctx = try ensureCompatContext(&mod_mgr);
+    const prev = active_compat;
+    active_compat = ctx;
+    defer active_compat = prev;
+
+    const TestCSide = struct {
+        var timer_hits: u32 = 0;
+
+        fn cGreet(_: ?*anyopaque, irp: ?*CTclInterp, argc: c_int, argv: ?[*]?[*:0]const u8) callconv(.c) c_int {
+            Tcl_ResetResult(irp);
+            _ = Tcl_SetVar(irp, "c_last_argc", if (argc >= 2) argv.?[1].? else "none", 0);
+            _ = Tcl_Eval(irp, "expr {20 + 22}");
+            const eval_res = Tcl_GetStringResult(irp);
+            var saved: [32]u8 = undefined;
+            const es = std.mem.span(eval_res);
+            @memcpy(saved[0..es.len], es);
+            saved[es.len] = 0;
+            Tcl_SetResult(irp, @constCast("hi"), null);
+            Tcl_AppendResult(irp, ":", @as([*:0]const u8, @ptrCast(&saved)), @as(?[*:0]const u8, null));
+            Tcl_AppendElement(irp, Tcl_GetVar(irp, "c_last_argc", 0));
+            return 0;
+        }
+
+        fn cTimerCb() callconv(.c) c_int {
+            timer_hits += 1;
+            return 0;
+        }
+    };
+
+    const cmds = [_]TclCmdEntry{
+        .{ .name = "cgreet", .func = @ptrCast(&TestCSide.cGreet) },
+        .{ .name = null, .func = null },
+    };
+    const add_fn: *const fn (?[*]const TclCmdEntry) callconv(.c) void = @ptrCast(@alignCast(global_table[14].?));
+    const rem_fn: *const fn (?[*]const TclCmdEntry) callconv(.c) void = @ptrCast(@alignCast(global_table[15].?));
+    add_fn(&cmds);
+
+    const out = try tcl_eng.eval("cgreet Alice");
+    defer a.free(out);
+    try std.testing.expectEqualStrings("hi:42 Alice", out);
+    try std.testing.expectEqualStrings("Alice", bot.getVar("c_last_argc").?);
+
+    rem_fn(&cmds);
+    try std.testing.expectError(error.TclError, tcl_eng.eval("cgreet Alice"));
+
+    // UserDB + Channel + Timer global[] slots
+    const f_adduser: *const fn (?*anyopaque, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, c_int) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(global_table[46].?));
+    const f_get_h: *const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(global_table[56].?));
+    const f_ch_h: *const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) c_int = @ptrCast(@alignCast(global_table[60].?));
+    const f_get_fr: *const fn (?*anyopaque, ?*FlagRecordC, ?[*:0]const u8) callconv(.c) void = @ptrCast(@alignCast(global_table[74].?));
+    const f_set_fr: *const fn (?*anyopaque, ?*const FlagRecordC, ?[*:0]const u8) callconv(.c) void = @ptrCast(@alignCast(global_table[75].?));
+
+    const u_p = f_adduser(null, "Bob", "*!*bob@host.org", "pw", @bitCast(@as(u32, core.flags.USER_OP)));
+    try std.testing.expect(u_p != null);
+    try std.testing.expectEqual(@as(c_int, 1), f_ch_h(u_p, "Bobby"));
+    try std.testing.expect(f_get_h(null, "Bobby") != null);
+
+    var fr: FlagRecordC = undefined;
+    f_get_fr(u_p, &fr, null);
+    fr.global |= @bitCast(@as(u32, core.flags.USER_MASTER));
+    f_set_fr(u_p, &fr, null);
+    try std.testing.expect((users.getByHandle("Bobby").?.flags & core.flags.USER_MASTER) != 0);
+
+    _ = try chans.addChannel("#compat");
+    const f_findchan: *const fn (?[*:0]const u8) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(global_table[205].?));
+    const f_u_addban: *const fn (?*anyopaque, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, c_long, c_int) callconv(.c) c_int = @ptrCast(@alignCast(global_table[189].?));
+    const f_ischanban: *const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) c_int = @ptrCast(@alignCast(global_table[191].?));
+    const f_u_delban: *const fn (?*anyopaque, ?[*:0]const u8, c_int) callconv(.c) c_int = @ptrCast(@alignCast(global_table[190].?));
+
+    const ch_p = f_findchan("#compat");
+    try std.testing.expect(ch_p != null);
+    try std.testing.expectEqual(@as(c_int, 1), f_u_addban(ch_p, "*!*troll@*", "Bobby", "spam", 0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), f_ischanban(ch_p, "*!*troll@*"));
+    try std.testing.expectEqual(@as(c_int, 1), f_u_delban(ch_p, "*!*troll@*", 0));
+    try std.testing.expectEqual(@as(c_int, 0), f_ischanban(ch_p, "*!*troll@*"));
+
+    const f_tcreate: *const fn (c_int, ?[*:0]const u8, ?*const anyopaque) callconv(.c) c_int = @ptrCast(@alignCast(global_table[141].?));
+    const f_tdestroy: *const fn (c_int, ?[*:0]const u8, ?*const anyopaque) callconv(.c) c_int = @ptrCast(@alignCast(global_table[142].?));
+    try std.testing.expectEqual(@as(c_int, 1), f_tcreate(1, "ctimer1", @ptrCast(&TestCSide.cTimerCb)));
+    _ = try timers.fireDue(bot.nowSeconds() * 1000 + 5000, null, null);
+    try std.testing.expectEqual(@as(u32, 1), TestCSide.timer_hits);
+    try std.testing.expectEqual(@as(c_int, 0), f_tdestroy(0, "ctimer1", null));
+}
+
+test "C-ABI compat slots 3 (module_rename), 68 (shareout), and 71 (chanout_but)" {
+    const a = std.testing.allocator;
+    var cfg = try @import("../config/root.zig").config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+
+    var dm = @import("../dcc/root.zig").dcc.DccManager.init(a, &bot, null);
+    defer dm.deinit();
+
+    var mgr = reg.ModuleManager.init(a, &bot, &dm);
+    defer mgr.deinit();
+    try mgr.registerBuiltin("dummy", struct {
+        fn start(_: *reg.ModuleManager) !reg.ModuleInitResult {
+            return .{ .major = 1, .minor = 0 };
+        }
+    }.start);
+    try mgr.loadModule("dummy");
+
+    const ShareProbe = struct {
+        var calls: usize = 0;
+        var last_arg: [128]u8 = undefined;
+        var last_len: usize = 0;
+        fn hook(_: ?*anyopaque) void {
+            calls += 1;
+        }
+        fn bnCall(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8, args: []const script.egg_api.EggValue) anyerror!script.egg_api.EggValue {
+            if (std.mem.eql(u8, name, "shareout") and args.len > 0) {
+                const s = args[0].string;
+                const n = @min(s.len, last_arg.len);
+                @memcpy(last_arg[0..n], s[0..n]);
+                last_len = n;
+            }
+            return .none;
+        }
+    };
+    ShareProbe.calls = 0;
+    ShareProbe.last_len = 0;
+    try mgr.hooks.addHook(.shareout, ShareProbe.hook, null);
+    bot.hooks.botnet_call_fn = ShareProbe.bnCall;
+
+    _ = try ensureCompatContext(&mgr);
+    active_compat = mgr.compat_state;
+    defer active_compat = null;
+
+    // Slot 3: module_rename
+    const f_rename: *const fn (?[*:0]const u8, ?[*:0]const u8) callconv(.c) c_int = @ptrCast(@alignCast(global_table[3].?));
+    try std.testing.expectEqual(@as(c_int, 1), f_rename("dummy", "renamed_mod"));
+    try std.testing.expect(mgr.findModule("renamed_mod") != null);
+    try std.testing.expect(mgr.findModule("dummy") == null);
+
+    // Slot 68: *(shareoutfunc *)(global[68])
+    const ShareoutFn = *const fn (?*anyopaque, ?[*:0]const u8, ...) callconv(.c) void;
+    const f_shareout_ptr: *const ShareoutFn = @ptrCast(@alignCast(global_table[68].?));
+    f_shareout_ptr.*(null, "n %s - %s\n", @as([*:0]const u8, "Alice"), @as([*:0]const u8, "o"));
+    try std.testing.expectEqual(@as(usize, 1), ShareProbe.calls);
+    try std.testing.expectEqualStrings("n Alice - o", ShareProbe.last_arg[0..ShareProbe.last_len]);
+
+    // Slot 71: chanout_but(exclude_idx, chan, fmt, ...)
+    const s1 = try dm.addVirtualSession("One", "localhost", 0);
+    s1.echo = false;
+    const s2 = try dm.addVirtualSession("Two", "localhost", 0);
+    s1.out_capture.clearRetainingCapacity();
+    s2.out_capture.clearRetainingCapacity();
+    const f_chanout: *const fn (c_int, c_int, ?[*:0]const u8, ...) callconv(.c) void = @ptrCast(@alignCast(global_table[71].?));
+    f_chanout(@intCast(s1.idx), 0, "hello %s\n", @as([*:0]const u8, "chan"));
+    try std.testing.expectEqual(@as(usize, 0), s1.out_capture.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, s2.out_capture.items, "hello chan") != null);
 }

@@ -257,6 +257,9 @@ const VAR_MAP = [_]VarMapping{
     .{ .conf_name = "webui-user", .section = "webui", .toml_key = "user" },
     .{ .conf_name = "webui-pass", .section = "webui", .toml_key = "password" },
     .{ .conf_name = "webui-tls", .section = "webui", .toml_key = "tls" },
+
+    // [tcl]
+    .{ .conf_name = "tcl-compat-mode", .section = "tcl", .toml_key = "compat_mode" },
 };
 
 const SECTION_ORDER = [_][]const u8{
@@ -762,7 +765,29 @@ const Converter = struct {
                 continue;
             }
             if (std.mem.eql(u8, sec, "tcl")) {
-                try writeTomlArraySection(&out, self.allocator, "tcl", "commands", self.tcl_commands.items);
+                const kvs = self.kv_sections.get("tcl");
+                if ((kvs != null and kvs.?.items.len > 0) or self.tcl_commands.items.len > 0) {
+                    try out.appendSlice(self.allocator, "[tcl]\n");
+                    if (kvs) |list| {
+                        for (list.items) |kv| {
+                            if (isValidBareKey(kv.key)) {
+                                try out.print(self.allocator, "{s} = {s}\n", .{ kv.key, kv.toml_val });
+                            } else {
+                                const qk = try formatTomlBasicString(self.allocator, kv.key);
+                                defer self.allocator.free(qk);
+                                try out.print(self.allocator, "{s} = {s}\n", .{ qk, kv.toml_val });
+                            }
+                        }
+                    }
+                    if (self.tcl_commands.items.len > 0) {
+                        try out.appendSlice(self.allocator, "commands = [\n");
+                        for (self.tcl_commands.items) |it| {
+                            try out.print(self.allocator, "  {s},\n", .{it});
+                        }
+                        try out.appendSlice(self.allocator, "]\n");
+                    }
+                    try out.append(self.allocator, '\n');
+                }
                 continue;
             }
 

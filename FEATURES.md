@@ -9,8 +9,8 @@
 
 ## Scripting & Automation
 
-- **Pure-Zig Tcl 8.6 Interpreter**: Dodekalogue parser, `proc`/`uplevel`/`upvar`/`global`, `namespace eval` & `variable`, `trace`, POSIX file channels (`open`/`gets`/`puts`/`read`/`eof`/`close`), `package provide eggdrop 1.10.1`, regex/glob, and bounded step budget — zero external `libtcl` dependency.
-- **Optional CPython 3.14 (`-Denable-python=true`)**: 247 commands at 1:1 parity with Tcl, cross-language `eggdrop.tcl` bridge, and `scripts/eggtools.py`.
+- **Pure-Zig Tcl 9.1 Interpreter + Tcl 8.x Compatibility Layer**: Modern Tcl 9.1 (`9.1.0`) semantics (`const`, `lseq`, `lpop`, `lremove`, `ledit`, `lmap`, `lfilter`, `lsort -stride`, `dict getdef`, `array default`, `unicode`, `readFile`/`writeFile`, `file home|tildeexpand|tempdir`, `chan isbinary`, `encoding profiles`, `try`/`throw`, `apply`, `tailcall`, C99 math, `tcl::timer`) plus an isolated Tcl 8.x compatibility layer (`tcl::compat`, `package require Tcl 8.x` scoped detection, `[tcl] compat_mode = "auto|tcl9_strict|tcl8"`, `legacy_scripts`) and bounded step budget — zero external `libtcl` dependency.
+- **Optional CPython 3.14 (`-Denable-python=true`)**: 275 commands at 1:1 parity with Tcl, cross-language `eggdrop.tcl` bridge, and `scripts/eggtools.py`.
 - **Unified Bind & Timer Engine**: Complete Eggdrop bind tables (`dcc`, `msg`, `msgm`, `pub`, `pubm`, `join`, `part`, `kick`, `mode`, `nick`, `raw`, `ctcp`, `ctcr`, `evnt`, `filt`, `chon`, `chof`, `chat`, `act`, `bcst`, `bot`, `link`, `disc`, `away`, `nkch`, `load`, `unld`, `time`, `cron`) plus `timer`/`utimer`.
 
 ## Modules & Legacy C Compatibility

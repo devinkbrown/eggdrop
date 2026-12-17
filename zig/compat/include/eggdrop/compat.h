@@ -114,6 +114,24 @@ typedef uint32_t IP;
 typedef void Tcl_Interp;
 typedef void *ClientData;
 
+#define TCL_OK       0
+#define TCL_ERROR    1
+#define TCL_RETURN   2
+#define TCL_BREAK    3
+#define TCL_CONTINUE 4
+#define TCL_VOLATILE ((void (*)(char *))1)
+#define TCL_STATIC   ((void (*)(char *))0)
+#define TCL_DYNAMIC  ((void (*)(char *))3)
+
+void        Tcl_SetResult(Tcl_Interp *irp, char *result, void (*freeProc)(char *));
+void        Tcl_AppendResult(Tcl_Interp *irp, ...);
+void        Tcl_AppendElement(Tcl_Interp *irp, const char *element);
+const char *Tcl_GetStringResult(Tcl_Interp *irp);
+void        Tcl_ResetResult(Tcl_Interp *irp);
+int         Tcl_Eval(Tcl_Interp *irp, const char *script);
+const char *Tcl_SetVar(Tcl_Interp *irp, const char *varName, const char *newValue, int flags);
+const char *Tcl_GetVar(Tcl_Interp *irp, const char *varName, int flags);
+
 /* =========================================================================
  * Forward Struct Declarations & Common ABI Structs
  * ========================================================================= */
@@ -556,17 +574,25 @@ typedef void (*shareoutfunc)(void *, const char *, ...) ATTRIBUTE_FORMAT(printf,
 #define int_to_base10 ((char *(*)(int))global[22])
 #define simple_sprintf ((int (*)(char *, const char *, ...))global[23])
 
-/* 51, 62, 64 - 71 */
-#define deluser          ((int (*)(const char *))global[51])
-#define count_users      ((int (*)(struct userrec *))global[62])
-#define break_down_flags ((void (*)(const char *, struct flag_record *, struct flag_record *))global[64])
-#define build_flags      ((void (*)(char *, struct flag_record *, struct flag_record *))global[65])
-#define flagrec_eq       ((int (*)(struct flag_record *, struct flag_record *))global[66])
-#define flagrec_ok       ((int (*)(struct flag_record *, struct flag_record *))global[67])
-#define shareout         (*(shareoutfunc *)(global[68]))
-#define dprintf          ((dprintffunc)(global[69]))
-#define chatout          ((chatoutfunc)(global[70]))
-#define chanout_but      ((chanout_butfunc)(global[71]))
+/* 46, 51 - 83 */
+#define adduser           ((struct userrec *(*)(struct userrec *, const char *, const char *, const char *, int))global[46])
+#define deluser           ((int (*)(const char *))global[51])
+#define addhost_by_handle ((void (*)(const char *, const char *))global[52])
+#define delhost_by_handle ((int (*)(const char *, const char *))global[53])
+#define get_user_by_handle ((struct userrec *(*)(struct userrec *, const char *))global[56])
+#define get_user_by_host  ((struct userrec *(*)(const char *))global[57])
+#define change_handle     ((int (*)(struct userrec *, const char *))global[60])
+#define count_users       ((int (*)(struct userrec *))global[62])
+#define break_down_flags  ((void (*)(const char *, struct flag_record *, struct flag_record *))global[64])
+#define build_flags       ((void (*)(char *, struct flag_record *, struct flag_record *))global[65])
+#define flagrec_eq        ((int (*)(struct flag_record *, struct flag_record *))global[66])
+#define flagrec_ok        ((int (*)(struct flag_record *, struct flag_record *))global[67])
+#define shareout          (*(shareoutfunc *)(global[68]))
+#define dprintf           ((dprintffunc)(global[69]))
+#define chatout           ((chatoutfunc)(global[70]))
+#define chanout_but       ((chanout_butfunc)(global[71]))
+#define get_user_flagrec  ((void (*)(struct userrec *, struct flag_record *, const char *))global[74])
+#define set_user_flagrec  ((void (*)(struct userrec *, struct flag_record *, const char *))global[75])
 
 /* 88 - 139 */
 #define check_tcl_event  ((void (*)(const char *))global[88])
@@ -583,9 +609,16 @@ typedef void (*shareoutfunc)(void *, const char *, ...) ATTRIBUTE_FORMAT(printf,
 #define Version          ((char *)(global[122]))
 #define botnetnick       ((char *)(global[123]))
 #define now              (*(time_t *)global[129])
+#define tputs            ((void (*)(int, const char *, unsigned int))global[125])
+#define killsock         ((void (*)(int))global[126])
 #define newsplit         ((char *(*)(char **))global[137])
 #define splitnick        ((char *(*)(char **))global[138])
 #define splitc           ((void (*)(char *, char *, char))global[139])
+#define open_telnet      ((int (*)(int, const char *, int))global[140])
+#define timer_create_secs ((int (*)(int, const char *, IntFunc))global[141])
+#define timer_destroy    ((int (*)(int, const char *, IntFunc))global[142])
+#define iptostr          ((const char *(*)(IP))global[143])
+#define my_htonl         ((IP (*)(IP))global[144])
 
 /* 153 - 224 */
 #define wild_match       ((int (*)(const char *, const char *))global[153])
@@ -609,7 +642,12 @@ typedef void (*shareoutfunc)(void *, const char *, ...) ATTRIBUTE_FORMAT(printf,
 #define H_disc           (*(p_tcl_bind_list *)(global[185]))
 #define H_away           (*(p_tcl_bind_list *)(global[186]))
 #define H_nkch           (*(p_tcl_bind_list *)(global[187]))
+#define u_addban         ((int (*)(struct chanset_t *, const char *, const char *, const char *, time_t, int))global[189])
+#define u_delban         ((int (*)(struct chanset_t *, const char *, int))global[190])
+#define ischanban        ((int (*)(struct chanset_t *, const char *))global[191])
 #define putlog           ((putlogfunc)(global[197]))
+#define findchan         ((struct chanset_t *(*)(const char *))global[205])
+#define findchan_by_dname ((struct chanset_t *(*)(const char *))global[206])
 #define botname          ((char *)(global[211]))
 #define rfc_casecmp      ((int (*)(const char *, const char *))(*(Function **)(global[218])))
 #define rfc_ncasecmp     ((int (*)(const char *, const char *, int *))(*(Function **)(global[219])))

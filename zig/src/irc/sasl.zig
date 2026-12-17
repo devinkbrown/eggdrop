@@ -32,8 +32,15 @@ pub const Mechanism = enum {
     }
 
     pub fn fromName(name: []const u8) ?Mechanism {
-        inline for (std.meta.fields(Mechanism)) |f| {
-            const m: Mechanism = @enumFromInt(f.value);
+        const all = [_]Mechanism{
+            .plain,
+            .external,
+            .scram_sha_256,
+            .scram_sha_512,
+            .ecdsa_nist256p_challenge,
+            .ecdh_x25519_challenge,
+        };
+        for (all) |m| {
             if (std.ascii.eqlIgnoreCase(name, m.wireName())) return m;
         }
         return null;

@@ -1037,6 +1037,18 @@ blowfish_use_mode = "cbc"
 # ────────────────────────────────────────────────────────────────────────────
 
 [tcl]
+# Interpreter compatibility mode:
+#   "auto"        — Tcl 9.1 ("9.1.0") with automatic per-script Tcl 8.x / Tcl 9
+#                   detection (`source` pre-scan + runtime `package require Tcl 8.x`
+#                   + `legacy_scripts`) (default)
+#   "tcl9_strict" — Pure Tcl 9.1 semantics; disables all Tcl 8 shims
+#   "tcl8"        — Global Tcl 8.6 ("8.6.18") emulation (leading-zero octal, etc.)
+compat_mode = "auto"
+
+# Optional list of scripts that should always be sourced in an isolated Tcl 8.x
+# compatibility scope even if they do not call `package require Tcl 8.x`:
+# legacy_scripts = ["scripts/some_old_tcl8_script.tcl"]
+
 commands = [
   # Disable the 'simul' partyline command (owners can simulate other users).
   # Remove this line only if you fully trust all your owners.
@@ -1089,7 +1101,8 @@ commands = [
 
 # ────────────────────────────────────────────────────────────────────────────
 # SCRIPTING FILES (.tcl and .py auto-detected)
-# Evaluated by Zigdrop's Pure-Zig Tcl 8.6 interpreter (and CPython 3.14 for .py).
+# Evaluated by Zigdrop's Pure-Zig Tcl 9.1 interpreter (with Tcl 8.x compat
+# layer) and embedded CPython 3.14 for .py.
 # ────────────────────────────────────────────────────────────────────────────
 
 [scripts]

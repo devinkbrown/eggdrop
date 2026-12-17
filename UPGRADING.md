@@ -46,4 +46,4 @@ Existing `#include "src/mod/module.h"` or `#include "eggdrop/module.h"` modules 
 
 - `-n` keeps the bot in the foreground; `-t` enters terminal mode.
 - TLS 1.2/1.3 is built directly into ArmorTLS (OpenSSL is no longer required).
-- Tcl 8.6 scripts run via Zigdrop's built-in pure-Zig interpreter without installing `libtcl`.
+- Tcl 9.1 and legacy Tcl 8.x scripts run via Zigdrop's built-in pure-Zig interpreter with automatic per-script compatibility detection — without installing `libtcl`.

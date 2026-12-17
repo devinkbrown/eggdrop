@@ -204,7 +204,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"script."},
     });
     const run_script_tests = b.addRunArtifact(script_tests);
-    const test_script_step = b.step("test-script", "Run fast Phase 5 pure-Zig script engine tests (binds + egg_api + Tcl 8.6)");
+    const test_script_step = b.step("test-script", "Run fast Phase 5 pure-Zig script engine tests (binds + egg_api + Tcl 9.1 & Tcl 8.x compat)");
     test_script_step.dependOn(&run_script_tests.step);
 
     // Embedded CPython 3.14 + all 247 commands + tclpython cross-bridge tests

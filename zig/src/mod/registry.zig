@@ -179,6 +179,7 @@ pub const ModuleManager = struct {
         if (self.bot.hooks.mod_ctx == @as(?*anyopaque, self)) {
             self.bot.hooks.load_module_fn = null;
             self.bot.hooks.unload_module_fn = null;
+            self.bot.hooks.mod_hook_fn = null;
             self.bot.hooks.mod_ctx = null;
         }
         // Unload loaded modules in reverse order so dependencies tear down cleanly.
@@ -208,6 +209,13 @@ pub const ModuleManager = struct {
         self.bot.hooks.mod_ctx = self;
         self.bot.hooks.load_module_fn = hookLoadModule;
         self.bot.hooks.unload_module_fn = hookUnloadModule;
+        self.bot.hooks.mod_hook_fn = hookModDispatch;
+    }
+
+    fn hookModDispatch(ctx: ?*anyopaque, raw_id: u8) void {
+        const self: *ModuleManager = @ptrCast(@alignCast(ctx.?));
+        const hid = std.enums.fromInt(HookId, raw_id) orelse return;
+        self.hooks.callHook(hid);
     }
 
     fn hookLoadModule(ctx: ?*anyopaque, name: []const u8) anyerror!void {

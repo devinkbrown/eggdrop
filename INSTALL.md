@@ -36,7 +36,7 @@ All test suites live inside `zig/build.zig`:
 cd zig
 
 # Fast subsystem suites
-zig build test-script --summary all    # Bindings, egg_api, Pure-Zig Tcl 8.6 + shipped/Eggheads scripts
+zig build test-script --summary all    # Bindings, egg_api, Pure-Zig Tcl 9.1 + Tcl 8.x compat + shipped/Eggheads scripts
 zig build test-irc --summary all       # IRC/IRCv3/IRCX/SASL/queue/loopback mock-IRCd
 zig build test-dcc --summary all       # DCC chat, partyline commands, telnet auth
 zig build test-botnet --summary all    # Tandem botnet linking & userfile share

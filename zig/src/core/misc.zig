@@ -287,6 +287,91 @@ pub fn formatCtimeUtc(buf: []u8, epoch_secs: i64) []const u8 {
     ) catch buf[0..0];
 }
 
+pub fn parseTimezoneOffsetSecs(tz: []const u8) i32 {
+    const t = rmSpace(tz);
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "UTC") or std.ascii.eqlIgnoreCase(t, "GMT")) return 0;
+    if (std.ascii.eqlIgnoreCase(t, "EST")) return -5 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "EDT") or std.ascii.eqlIgnoreCase(t, "AST")) return -4 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "CST")) return -6 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "CDT")) return -5 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "MST")) return -7 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "MDT")) return -6 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "PST")) return -8 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "PDT")) return -7 * 3600;
+    if (std.ascii.eqlIgnoreCase(t, "CET")) return 3600;
+    if (std.ascii.eqlIgnoreCase(t, "CEST")) return 2 * 3600;
+    var s = t;
+    if (std.ascii.startsWithIgnoreCase(s, "UTC") or std.ascii.startsWithIgnoreCase(s, "GMT")) s = s[3..];
+    if (s.len >= 2 and (s[0] == '+' or s[0] == '-')) {
+        const sign: i32 = if (s[0] == '-') -1 else 1;
+        const hrs = std.fmt.parseInt(i32, s[1..@min(s.len, 3)], 10) catch return 0;
+        const mins: i32 = if (s.len >= 5 and s[3] == ':')
+            (std.fmt.parseInt(i32, s[4..@min(s.len, 6)], 10) catch 0)
+        else if (s.len >= 5)
+            (std.fmt.parseInt(i32, s[3..5], 10) catch 0)
+        else
+            0;
+        return sign * (hrs * 3600 + mins * 60);
+    }
+    return 0;
+}
+
+/// Format Unix timestamp according to strftime format tokens (`%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%s`, `%%`).
+pub fn formatStrftimeUtc(buf: []u8, fmt: []const u8, epoch_secs: i64, tz_offset_secs: i32) []const u8 {
+    const dt = splitUtcEpoch(epoch_secs + tz_offset_secs);
+    const wdays_short = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    const wdays_full = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    const months_short = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const months_full = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < fmt.len and pos < buf.len) : (i += 1) {
+        if (fmt[i] != '%' or i + 1 >= fmt.len) {
+            buf[pos] = fmt[i];
+            pos += 1;
+            continue;
+        }
+        i += 1;
+        const spec = fmt[i];
+        const piece: []const u8 = switch (spec) {
+            '%' => "%",
+            'Y' => std.fmt.bufPrint(buf[pos..], "{d:0>4}", .{dt.year}) catch break,
+            'y' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{@mod(dt.year, 100)}) catch break,
+            'm' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.month}) catch break,
+            'd' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.day}) catch break,
+            'e' => std.fmt.bufPrint(buf[pos..], "{d: >2}", .{dt.day}) catch break,
+            'H' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.hour}) catch break,
+            'M' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.min}) catch break,
+            'S' => std.fmt.bufPrint(buf[pos..], "{d:0>2}", .{dt.sec}) catch break,
+            'a' => wdays_short[dt.weekday],
+            'A' => wdays_full[dt.weekday],
+            'b', 'h' => months_short[dt.month - 1],
+            'B' => months_full[dt.month - 1],
+            'w' => std.fmt.bufPrint(buf[pos..], "{d}", .{dt.weekday}) catch break,
+            's' => std.fmt.bufPrint(buf[pos..], "{d}", .{epoch_secs}) catch break,
+            'T' => std.fmt.bufPrint(buf[pos..], "{d:0>2}:{d:0>2}:{d:0>2}", .{ dt.hour, dt.min, dt.sec }) catch break,
+            'F' => std.fmt.bufPrint(buf[pos..], "{d:0>4}-{d:0>2}-{d:0>2}", .{ dt.year, dt.month, dt.day }) catch break,
+            else => {
+                if (pos + 2 <= buf.len) {
+                    buf[pos] = '%';
+                    buf[pos + 1] = spec;
+                    pos += 2;
+                }
+                continue;
+            },
+        };
+        if (@intFromPtr(piece.ptr) >= @intFromPtr(buf.ptr) and @intFromPtr(piece.ptr) < @intFromPtr(buf.ptr) + buf.len) {
+            pos += piece.len;
+        } else {
+            const n = @min(piece.len, buf.len - pos);
+            @memcpy(buf[pos..][0..n], piece[0..n]);
+            pos += n;
+        }
+    }
+    return buf[0..pos];
+}
+
 pub fn md5Hex(data: []const u8) [32]u8 {
     var digest: [16]u8 = undefined;
     std.crypto.hash.Md5.hash(data, &digest, .{});

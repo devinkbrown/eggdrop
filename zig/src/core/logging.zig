@@ -39,13 +39,59 @@ pub const Logger = struct {
     in_hook: bool = false,
     show_timestamp: bool = true,
     keep_all_logs: bool = false,
+    log_forever: bool = false,
     raw_log: bool = false,
     to_stdout: bool = false,
     use_stderr: bool = false,
+    max_logs: u32 = 5,
+    tz_offset_secs: i32 = 0,
+    timestamp_fmt_buf: [64]u8 = undefined,
+    timestamp_fmt_len: usize = 0,
+    now_override_s: ?i64 = null,
     stats: LogStats = .{},
 
     pub fn init(allocator: std.mem.Allocator) Logger {
         return .{ .allocator = allocator };
+    }
+
+    pub fn setTimestampFormat(self: *Logger, fmt: []const u8) void {
+        const n = @min(fmt.len, self.timestamp_fmt_buf.len);
+        @memcpy(self.timestamp_fmt_buf[0..n], fmt[0..n]);
+        self.timestamp_fmt_len = n;
+    }
+
+    pub fn formatStamp(self: *const Logger, buf: *[80]u8, now_s: i64) []const u8 {
+        if (!self.show_timestamp) return "";
+        if (self.timestamp_fmt_len > 0) {
+            const s = misc.formatStrftimeUtc(buf[0..78], self.timestamp_fmt_buf[0..self.timestamp_fmt_len], now_s, self.tz_offset_secs);
+            buf[s.len] = ' ';
+            return buf[0 .. s.len + 1];
+        }
+        const dt = misc.splitUtcEpoch(now_s + self.tz_offset_secs);
+        return std.fmt.bufPrint(buf, "[{d:0>2}:{d:0>2}:{d:0>2}] ", .{ dt.hour, dt.min, dt.sec }) catch "";
+    }
+
+    pub fn rotateLogs(self: *Logger, now_s: i64, suffix_fmt: []const u8, keep_all: bool, log_forever: bool) void {
+        if (log_forever or self.log_forever) return;
+        self.flushRepeats();
+        var sfx_buf: [64]u8 = undefined;
+        const sfx = if (keep_all and suffix_fmt.len > 0)
+            misc.formatStrftimeUtc(&sfx_buf, suffix_fmt, now_s, self.tz_offset_secs)
+        else
+            ".yesterday";
+
+        for (self.logs.items) |*lf| {
+            var old_buf: [512]u8 = undefined;
+            var new_buf: [512]u8 = undefined;
+            const old_s = std.fmt.bufPrint(&old_buf, "{s}\x00", .{lf.filename}) catch continue;
+            const new_s = std.fmt.bufPrint(&new_buf, "{s}{s}\x00", .{ lf.filename, sfx }) catch continue;
+            const old_z: [*:0]const u8 = @ptrCast(old_s.ptr);
+            const new_z: [*:0]const u8 = @ptrCast(new_s.ptr);
+            if (std.posix.errno(std.posix.system.renameat(std.posix.AT.FDCWD, old_z, std.posix.AT.FDCWD, new_z)) == .SUCCESS) {
+                lf.bytes_written = 0;
+                self.stats.rotations += 1;
+            }
+        }
     }
 
     pub fn deinit(self: *Logger) void {
@@ -65,6 +111,7 @@ pub const Logger = struct {
         filename: []const u8,
         max_size_kb: u64,
     ) !void {
+        if (self.max_logs > 0 and self.logs.items.len >= self.max_logs) return;
         const ch = try self.allocator.dupe(u8, channel);
         errdefer self.allocator.free(ch);
         const fn_owned = try self.allocator.dupe(u8, filename);
@@ -104,13 +151,9 @@ pub const Logger = struct {
             }
         }
 
-        const now_s = @divTrunc(platform.realtimeMillis(), 1000);
-        const dt = misc.splitUtcEpoch(now_s);
-        var stamp_buf: [16]u8 = undefined;
-        const stamp = if (self.show_timestamp)
-            std.fmt.bufPrint(&stamp_buf, "[{d:0>2}:{d:0>2}:{d:0>2}] ", .{ dt.hour, dt.min, dt.sec }) catch ""
-        else
-            "";
+        const now_s = self.now_override_s orelse @divTrunc(platform.realtimeMillis(), 1000);
+        var stamp_buf: [80]u8 = undefined;
+        const stamp = self.formatStamp(&stamp_buf, now_s);
 
         var line_buf: [2200]u8 = undefined;
         const line = std.fmt.bufPrint(&line_buf, "{s}{s}\n", .{ stamp, raw_msg }) catch {
@@ -161,13 +204,9 @@ pub const Logger = struct {
     }
 
     pub fn flushRepeats(self: *Logger) void {
-        const now_s = @divTrunc(platform.realtimeMillis(), 1000);
-        const dt = misc.splitUtcEpoch(now_s);
-        var stamp_buf: [16]u8 = undefined;
-        const stamp = if (self.show_timestamp)
-            std.fmt.bufPrint(&stamp_buf, "[{d:0>2}:{d:0>2}:{d:0>2}] ", .{ dt.hour, dt.min, dt.sec }) catch ""
-        else
-            "";
+        const now_s = self.now_override_s orelse @divTrunc(platform.realtimeMillis(), 1000);
+        var stamp_buf: [80]u8 = undefined;
+        const stamp = self.formatStamp(&stamp_buf, now_s);
         for (self.logs.items) |*lf| {
             if (lf.repeats > 0) {
                 var rep_buf: [128]u8 = undefined;
@@ -286,4 +325,38 @@ test "Logger filtering, repeat suppression, file writing, and listener dispatch"
         "hello world\nLast message repeated 2 time(s).\nbot started\n",
         content,
     );
+}
+
+test "Logger timestamp_format, timezone offset, and logfile_suffix rotation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const log_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rot.log" });
+    defer std.testing.allocator.free(log_path);
+    const rot_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rot.log.19700101" });
+    defer std.testing.allocator.free(rot_path);
+
+    var logger = Logger.init(std.testing.allocator);
+    defer logger.deinit();
+    logger.setTimestampFormat("[%Y-%m-%d %H:%M:%S]");
+    logger.tz_offset_secs = 0;
+    logger.now_override_s = 3661; // 1970-01-01 01:01:01 UTC
+
+    try logger.addLogFile(flags_mod.LOG_MISC, "*", log_path, 0);
+    logger.putLog(flags_mod.LOG_MISC, "*", "custom stamp", .{});
+
+    const pre_rot = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(pre_rot);
+    try std.testing.expectEqualStrings("[1970-01-01 01:01:01] custom stamp\n", pre_rot);
+
+    // log_forever skips rotation
+    logger.rotateLogs(3661, ".%Y%m%d", true, true);
+    try std.testing.expectEqual(@as(u64, 0), logger.stats.rotations);
+
+    // Real rotation renames file with formatted logfile_suffix
+    logger.rotateLogs(3661, ".%Y%m%d", true, false);
+    try std.testing.expectEqual(@as(u64, 1), logger.stats.rotations);
+    const after_rot = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, rot_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(after_rot);
+    try std.testing.expectEqualStrings("[1970-01-01 01:01:01] custom stamp\n", after_rot);
 }

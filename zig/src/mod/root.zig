@@ -47,6 +47,8 @@ test "All 23 pure-Zig Eggdrop modules load, execute parity behaviors, enforce de
     defer binds.deinit();
     var traffic = net.socket.TrafficStats{};
 
+    _ = try users.addUser("Admin", null, core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_PARTY);
+
     var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
     defer bot.deinit();
     bot.now_override_s = 1_700_000_000;
@@ -145,6 +147,141 @@ test "All 23 pure-Zig Eggdrop modules load, execute parity behaviors, enforce de
     try std.testing.expect(std.mem.indexOf(u8, rep, "Module: filesys") != null);
 }
 
+test "Live utility modules: wire, ident loopback server, compress/filesys/transfer Tcl & DCC, uptime packet" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(tmp_root);
+
+    var cfg = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    _ = try users.addUser("Admin", null, core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_PARTY);
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+    try bot.setVar("files-path", tmp_root);
+
+    const eng = try script.tcl_egg.TclEngine.init(a, &bot);
+    defer eng.deinit();
+
+    var dcc_mgr = dcc.dcc.DccManager.init(a, &bot, null);
+    defer dcc_mgr.deinit();
+    dcc_mgr.installDccHook();
+    const sess = try dcc_mgr.addVirtualSession("Admin", "localhost", 0);
+
+    var mod_mgr = registry.ModuleManager.init(a, &bot, &dcc_mgr);
+    defer mod_mgr.deinit();
+    try registerAllBuiltins(&mod_mgr);
+    for ([_][]const u8{ "wire", "ident", "compress", "transfer", "filesys", "uptime" }) |m| {
+        try mod_mgr.loadModule(m);
+    }
+
+    // 1. wire.mod encrypt/decrypt partyline
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, ".wirekey secretkey", null);
+    try dcc_mgr.handleInputLine(sess, ".wire top secret msg", null);
+    const wire_pos = std.mem.indexOf(u8, sess.out_capture.items, "[WIRE:Admin] ").?;
+    const cipher_start = wire_pos + "[WIRE:Admin] ".len;
+    const cipher_end = std.mem.indexOfScalarPos(u8, sess.out_capture.items, cipher_start, '\r').?;
+    const dec_cmd = try std.fmt.allocPrint(a, ".wire decrypt {s}", .{sess.out_capture.items[cipher_start..cipher_end]});
+    defer a.free(dec_cmd);
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, dec_cmd, null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.out_capture.items, "[WIRE plain] top secret msg") != null);
+
+    // 2. ident.mod loopback server & client query
+    const id_info = mod_mgr.findModule("ident").?;
+    const id_st: *utility_mods.IdentState = @ptrCast(@alignCast(id_info.ctx.?));
+    const id_port = try id_st.listenPort(core.cidr.IpAddr.parse("127.0.0.1").?, 0);
+    const Responder = struct {
+        fn run(st: *utility_mods.IdentState) void {
+            for (0..30) |_| {
+                st.step();
+                net.socket.sleepMs(2);
+            }
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Responder.run, .{id_st});
+    const uid = utility_mods.queryIdentSync(a, core.cidr.IpAddr.parse("127.0.0.1").?, id_port, 6667, 50000, 1000).?;
+    th.join();
+    defer a.free(uid);
+    try std.testing.expectEqualStrings(cfg.bot.username, uid);
+
+    // 3. compressfile / uncompressfile / iscompressed Tcl commands
+    const f_raw = try std.fs.path.join(a, &.{ tmp_root, "sample.txt" });
+    defer a.free(f_raw);
+    const f_gz = try std.fs.path.join(a, &.{ tmp_root, "sample.txt.gz" });
+    defer a.free(f_gz);
+    try store.backend.atomicWriteFile(a, f_raw, "hello compress hello compress hello compress", 0o600);
+    const c_script = try std.fmt.allocPrint(a, "set r1 [iscompressed {s}]; compressfile {s} {s}; set r2 [iscompressed {s}]; uncompressfile {s}; set r3 [iscompressed {s}]; list $r1 $r2 $r3", .{ f_raw, f_raw, f_gz, f_gz, f_gz, f_gz });
+    defer a.free(c_script);
+    const c_res = try eng.eval(c_script);
+    defer a.free(c_res);
+    try std.testing.expectEqualStrings("0 1 0", c_res);
+
+    // 4. filesys.mod DCC .files mode & Tcl commands
+    try dcc_mgr.handleInputLine(sess, ".files", null);
+    try std.testing.expectEqual(dcc.dcc.DccType.files, sess.dtype);
+    try dcc_mgr.handleInputLine(sess, ".mkdir docs", null);
+    try dcc_mgr.handleInputLine(sess, ".cd docs", null);
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, ".pwd", null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.out_capture.items, "/docs") != null);
+    try dcc_mgr.handleInputLine(sess, ".cd /", null);
+    try dcc_mgr.handleInputLine(sess, ".desc sample.txt demo", null);
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, ".ls", null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.out_capture.items, "sample.txt - demo") != null);
+    try dcc_mgr.handleInputLine(sess, ".quit", null);
+    try std.testing.expectEqual(dcc.dcc.DccType.chat, sess.dtype);
+
+    const fs_res = try eng.eval("set d [getdesc sample.txt]; set dirs [getdirs]; list $d [llength $dirs]");
+    defer a.free(fs_res);
+    try std.testing.expectEqualStrings("demo 1", fs_res);
+
+    // 4b. filesys.mod extended Tcl API: setowner/getowner, setlink/getlink, setflags/getflags, fileresend/getgots
+    const fs_ext_script = try std.fmt.allocPrint(
+        a,
+        "setowner sample.txt Admin; setlink sample.txt /mirror/sample; setflags sample.txt +o; set r [fileresend {s} Alice]; list [getowner sample.txt] [getlink sample.txt] [getflags sample.txt] [getgots {s}] $r",
+        .{ f_raw, f_raw },
+    );
+    defer a.free(fs_ext_script);
+    const fs_ext = try eng.eval(fs_ext_script);
+    defer a.free(fs_ext);
+    try std.testing.expectEqualStrings("Admin /mirror/sample +o 1 0", fs_ext);
+
+    // 5. transfer.mod dccsend + .dccstat + .cancel
+    const send_script = try std.fmt.allocPrint(a, "dccsend {s} Alice", .{f_raw});
+    defer a.free(send_script);
+    const send_res = try eng.eval(send_script);
+    defer a.free(send_res);
+    try std.testing.expectEqualStrings("0", send_res);
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, ".dccstat", null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.out_capture.items, "sample.txt") != null);
+    sess.out_capture.clearRetainingCapacity();
+    try dcc_mgr.handleInputLine(sess, ".cancel *", null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.out_capture.items, "Cancelled 2") != null);
+
+    // 6. uptime.mod packet builder
+    const up_pkt = try utility_mods.buildUptimePacketAlloc(a, "Zigdrop", "irc.test:6667", 100, 200);
+    defer a.free(up_pkt);
+    try std.testing.expectEqualStrings("Zigdrop|irc.test:6667|100|200|Zigdrop 1.10.1", up_pkt);
+}
+
 test "C-ABI compat layer loads real third-party C .so module via dlopen, runs DCC cmd, and unloads cleanly" {
     if (!builtin.link_libc) return error.SkipZigTest;
     if (build_options.compat_demo_so.len == 0) return error.SkipZigTest;
@@ -163,6 +300,8 @@ test "C-ABI compat layer loads real third-party C .so module via dlopen, runs DC
     var binds = try script.binds.BindRegistry.initDefaults(a);
     defer binds.deinit();
     var traffic = net.socket.TrafficStats{};
+
+    _ = try users.addUser("Admin", null, core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_PARTY);
 
     var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
     defer bot.deinit();
@@ -224,6 +363,8 @@ test "C-ABI compat compiles and loads unmodified Eggdrop woobie.c (dcc[idx].nick
     defer binds.deinit();
     var traffic = net.socket.TrafficStats{};
 
+    _ = try users.addUser("Admin", null, core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_PARTY);
+
     var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
     defer bot.deinit();
 
@@ -273,6 +414,8 @@ test "C-ABI compat compiles and loads custom_compat_example.so (tcl_ints, tcl_st
     var binds = try script.binds.BindRegistry.initDefaults(a);
     defer binds.deinit();
     var traffic = net.socket.TrafficStats{};
+
+    _ = try users.addUser("Admin", null, core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_PARTY);
 
     var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
     defer bot.deinit();

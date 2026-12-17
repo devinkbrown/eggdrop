@@ -154,10 +154,16 @@ pub const WebUiServer = struct {
         });
         // Push to any connected WebSocket clients.
         if (self.clients.items.len > 0) {
-            const payload = try std.fmt.allocPrint(self.allocator, "{{\"type\":\"log\",\"chan\":\"{s}\",\"msg\":\"{s}\"}}", .{ chan, text });
-            defer self.allocator.free(payload);
-            const frame = try encodeWsTextFrameAlloc(self.allocator, payload);
+            var jb: std.ArrayList(u8) = .empty;
+            defer jb.deinit(self.allocator);
+            try jb.appendSlice(self.allocator, "{\"type\":\"log\",\"chan\":\"");
+            try appendJsonEscaped(&jb, self.allocator, chan);
+            try jb.appendSlice(self.allocator, "\",\"msg\":\"");
+            try appendJsonEscaped(&jb, self.allocator, text);
+            try jb.appendSlice(self.allocator, "\"}");
+            const frame = try encodeWsTextFrameAlloc(self.allocator, jb.items);
             defer self.allocator.free(frame);
+            if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 119); // HOOK_WEBUI_FRAME
             for (self.clients.items) |c| {
                 if (c.state == .websocket) c.sendBytes(frame) catch {};
             }
@@ -233,7 +239,7 @@ pub const WebUiServer = struct {
         return self.allocator.dupe(u8, tok);
     }
 
-    fn checkHttpAuth(self: *WebUiServer, headers: []const u8) bool {
+    fn checkHttpAuth(self: *WebUiServer, headers: []const u8, path: []const u8, query: []const u8) bool {
         if (findHeaderValue(headers, "Authorization")) |auth_val| {
             const trimmed = core.misc.rmSpace(auth_val);
             if (std.ascii.startsWithIgnoreCase(trimmed, "Bearer ")) {
@@ -249,6 +255,11 @@ pub const WebUiServer = struct {
                 const creds = buf[0..dec_len];
                 const col = std.mem.indexOfScalar(u8, creds, ':') orelse return false;
                 return self.verifyCredentials(creds[0..col], creds[col + 1 ..]);
+            }
+        }
+        if (std.mem.eql(u8, path, "/ws")) {
+            if (queryParam(query, "token")) |tok| {
+                return self.tokens.contains(tok);
             }
         }
         return false;
@@ -380,7 +391,7 @@ pub const WebUiServer = struct {
             if (self.isIpBlocked(c.ip_str, now_s)) {
                 return sendJson(c, self.allocator, 401, "Unauthorized", "{\"error\":\"too many failed attempts\"}");
             }
-            if (!self.checkHttpAuth(headers)) {
+            if (!self.checkHttpAuth(headers, path, query)) {
                 try self.recordAuthFailure(c.ip_str, now_s);
                 return sendJson(c, self.allocator, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
             }
@@ -406,21 +417,30 @@ pub const WebUiServer = struct {
 
         if (std.ascii.eqlIgnoreCase(method, "GET")) {
             if (std.mem.eql(u8, path, "/")) {
-                return sendHttpResponse(c, self.allocator, 200, "OK", "text/html; charset=utf-8", "<!doctype html><html><body><h1>Zigdrop WebUI</h1></body></html>");
+                return sendHttpResponse(c, self.allocator, 200, "OK", "text/html; charset=utf-8", DASHBOARD_HTML);
             } else if (std.mem.eql(u8, path, "/api/status")) {
                 const up = self.bot.nowSeconds() - self.bot.start_time_s;
-                const j = try std.fmt.allocPrint(self.allocator, "{{\"botnick\":\"{s}\",\"server\":\"{s}\",\"uptime\":{d},\"users\":{d},\"channels\":{d}}}", .{
-                    self.bot.botnick, self.bot.server_addr, up, self.bot.users.count(), self.bot.channels.channels.items.len,
+                var jb: std.ArrayList(u8) = .empty;
+                defer jb.deinit(self.allocator);
+                try jb.appendSlice(self.allocator, "{\"botnick\":\"");
+                try appendJsonEscaped(&jb, self.allocator, self.bot.botnick);
+                try jb.appendSlice(self.allocator, "\",\"server\":\"");
+                try appendJsonEscaped(&jb, self.allocator, self.bot.server_addr);
+                try jb.print(self.allocator, "\",\"uptime\":{d},\"users\":{d},\"channels\":{d}}}", .{
+                    up, self.bot.users.count(), self.bot.channels.channels.items.len,
                 });
-                defer self.allocator.free(j);
-                return sendJson(c, self.allocator, 200, "OK", j);
+                return sendJson(c, self.allocator, 200, "OK", jb.items);
             } else if (std.mem.eql(u8, path, "/api/channels")) {
                 var jb: std.ArrayList(u8) = .empty;
                 defer jb.deinit(self.allocator);
                 try jb.appendSlice(self.allocator, "{\"channels\":[");
                 for (self.bot.channels.channels.items, 0..) |ch, i| {
                     if (i > 0) try jb.append(self.allocator, ',');
-                    try jb.print(self.allocator, "{{\"name\":\"{s}\",\"modes\":\"{s}\"}}", .{ ch.dname, ch.chanmode });
+                    try jb.appendSlice(self.allocator, "{\"name\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, ch.dname);
+                    try jb.appendSlice(self.allocator, "\",\"modes\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, ch.chanmode);
+                    try jb.appendSlice(self.allocator, "\"}");
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
@@ -432,9 +452,11 @@ pub const WebUiServer = struct {
                     if (i > 0) try jb.append(self.allocator, ',');
                     var fr = u.getFlagRecord(null);
                     var fbuf: [64]u8 = undefined;
-                    try jb.print(self.allocator, "{{\"handle\":\"{s}\",\"flags\":\"{s}\",\"hosts\":{d}}}", .{
-                        u.handle, core.flags.buildFlags(&fbuf, &fr, null), u.hosts.items.len,
-                    });
+                    try jb.appendSlice(self.allocator, "{\"handle\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, u.handle);
+                    try jb.appendSlice(self.allocator, "\",\"flags\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, core.flags.buildFlags(&fbuf, &fr, null));
+                    try jb.print(self.allocator, "\",\"hosts\":{d}}}", .{u.hosts.items.len});
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
@@ -445,11 +467,14 @@ pub const WebUiServer = struct {
                 const u = self.bot.users.getByHandle(handle) orelse return sendJson(c, self.allocator, 404, "Not Found", "{\"error\":\"not found\"}");
                 var fr = u.getFlagRecord(null);
                 var fbuf: [64]u8 = undefined;
-                const j = try std.fmt.allocPrint(self.allocator, "{{\"handle\":\"{s}\",\"flags\":\"{s}\",\"hosts\":{d}}}", .{
-                    u.handle, core.flags.buildFlags(&fbuf, &fr, null), u.hosts.items.len,
-                });
-                defer self.allocator.free(j);
-                return sendJson(c, self.allocator, 200, "OK", j);
+                var jb: std.ArrayList(u8) = .empty;
+                defer jb.deinit(self.allocator);
+                try jb.appendSlice(self.allocator, "{\"handle\":\"");
+                try appendJsonEscaped(&jb, self.allocator, u.handle);
+                try jb.appendSlice(self.allocator, "\",\"flags\":\"");
+                try appendJsonEscaped(&jb, self.allocator, core.flags.buildFlags(&fbuf, &fr, null));
+                try jb.print(self.allocator, "\",\"hosts\":{d}}}", .{u.hosts.items.len});
+                return sendJson(c, self.allocator, 200, "OK", jb.items);
             } else if (std.mem.eql(u8, path, "/api/traffic") or std.mem.eql(u8, path, "/api/traffic/history")) {
                 const t = self.bot.traffic;
                 const j = try std.fmt.allocPrint(self.allocator, "{{\"irc_in\":{d},\"irc_out\":{d},\"partyline_in\":{d},\"partyline_out\":{d},\"botnet_in\":{d},\"botnet_out\":{d}}}", .{
@@ -469,7 +494,11 @@ pub const WebUiServer = struct {
                     if (pat.len > 0 and std.mem.indexOf(u8, l.text, pat) == null) continue;
                     if (!first) try jb.append(self.allocator, ',');
                     first = false;
-                    try jb.print(self.allocator, "{{\"ts\":{d},\"chan\":\"{s}\",\"msg\":\"{s}\"}}", .{ l.ts, l.chan, l.text });
+                    try jb.print(self.allocator, "{{\"ts\":{d},\"chan\":\"", .{l.ts});
+                    try appendJsonEscaped(&jb, self.allocator, l.chan);
+                    try jb.appendSlice(self.allocator, "\",\"msg\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, l.text);
+                    try jb.appendSlice(self.allocator, "\"}");
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
@@ -479,7 +508,11 @@ pub const WebUiServer = struct {
                 try jb.appendSlice(self.allocator, "{\"ignores\":[");
                 for (self.bot.users.ignores.items.items, 0..) |ig, i| {
                     if (i > 0) try jb.append(self.allocator, ',');
-                    try jb.print(self.allocator, "{{\"mask\":\"{s}\",\"note\":\"{s}\"}}", .{ ig.mask, ig.msg });
+                    try jb.appendSlice(self.allocator, "{\"mask\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, ig.mask);
+                    try jb.appendSlice(self.allocator, "\",\"note\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, ig.msg);
+                    try jb.appendSlice(self.allocator, "\"}");
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
@@ -489,7 +522,9 @@ pub const WebUiServer = struct {
                 try jb.appendSlice(self.allocator, "{\"modules\":[");
                 for (self.bot.loaded_modules.items, 0..) |m, i| {
                     if (i > 0) try jb.append(self.allocator, ',');
-                    try jb.print(self.allocator, "\"{s}\"", .{m});
+                    try jb.append(self.allocator, '"');
+                    try appendJsonEscaped(&jb, self.allocator, m);
+                    try jb.append(self.allocator, '"');
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
@@ -500,18 +535,25 @@ pub const WebUiServer = struct {
                 if (self.botnet_engine) |bn| {
                     for (bn.tand_bots.items, 0..) |tb, i| {
                         if (i > 0) try jb.append(self.allocator, ',');
-                        try jb.print(self.allocator, "{{\"bot\":\"{s}\",\"via\":\"{s}\",\"ver\":{d}}}", .{ tb.bot, tb.via, tb.ver });
+                        try jb.appendSlice(self.allocator, "{\"bot\":\"");
+                        try appendJsonEscaped(&jb, self.allocator, tb.bot);
+                        try jb.appendSlice(self.allocator, "\",\"via\":\"");
+                        try appendJsonEscaped(&jb, self.allocator, tb.via);
+                        try jb.print(self.allocator, "\",\"ver\":{d}}}", .{tb.ver});
                     }
                 }
                 try jb.appendSlice(self.allocator, "]}");
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
             } else if (std.mem.eql(u8, path, "/api/server/isupport")) {
                 if (self.irc_client) |ic| {
-                    const j = try std.fmt.allocPrint(self.allocator, "{{\"network\":\"{s}\",\"whox\":{any},\"ircx\":{any},\"modes\":{d}}}", .{
-                        ic.isupport.network_name, ic.isupport.whox, ic.isupport.ircx, ic.isupport.modes_per_line,
+                    var jb: std.ArrayList(u8) = .empty;
+                    defer jb.deinit(self.allocator);
+                    try jb.appendSlice(self.allocator, "{\"network\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, ic.isupport.network_name);
+                    try jb.print(self.allocator, "\",\"whox\":{any},\"ircx\":{any},\"modes\":{d}}}", .{
+                        ic.isupport.whox, ic.isupport.ircx, ic.isupport.modes_per_line,
                     });
-                    defer self.allocator.free(j);
-                    return sendJson(c, self.allocator, 200, "OK", j);
+                    return sendJson(c, self.allocator, 200, "OK", jb.items);
                 }
                 return sendJson(c, self.allocator, 200, "OK", "{\"whox\":false,\"ircx\":false}");
             }
@@ -559,7 +601,40 @@ pub const WebUiServer = struct {
                 const raw = jsonExtractStr(body, "line", &lbuf) orelse "";
                 try self.bot.enqueueLine(.server, raw);
                 return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
-            } else if (std.mem.eql(u8, path, "/api/join") or std.mem.eql(u8, path, "/api/part") or std.mem.eql(u8, path, "/api/nick") or std.mem.eql(u8, path, "/api/topic") or std.mem.eql(u8, path, "/api/mode") or std.mem.eql(u8, path, "/api/kick") or std.mem.eql(u8, path, "/api/ban") or std.mem.eql(u8, path, "/api/unban") or std.mem.eql(u8, path, "/api/op") or std.mem.eql(u8, path, "/api/deop") or std.mem.eql(u8, path, "/api/voice") or std.mem.eql(u8, path, "/api/devoice") or std.mem.eql(u8, path, "/api/kickban") or std.mem.eql(u8, path, "/api/invite") or std.mem.eql(u8, path, "/api/ctcp")) {
+            } else if (std.mem.eql(u8, path, "/api/kickban")) {
+                var cbuf: [128]u8 = undefined;
+                var nbuf: [128]u8 = undefined;
+                var mbuf: [128]u8 = undefined;
+                var rbuf: [256]u8 = undefined;
+                const chan = jsonExtractStr(body, "channel", &cbuf) orelse "";
+                const nick = jsonExtractStr(body, "nick", &nbuf) orelse "";
+                const mask = jsonExtractStr(body, "mask", &mbuf) orelse "";
+                const reason = jsonExtractStr(body, "reason", &rbuf) orelse "banned";
+                var ban_buf: [256]u8 = undefined;
+                const ban_line = if (mask.len > 0)
+                    try std.fmt.bufPrint(&ban_buf, "MODE {s} +b {s}", .{ chan, mask })
+                else
+                    try std.fmt.bufPrint(&ban_buf, "MODE {s} +b {s}!*@*", .{ chan, nick });
+                try self.bot.enqueueLine(.server, ban_line);
+                var kick_buf: [512]u8 = undefined;
+                const kick_line = try std.fmt.bufPrint(&kick_buf, "KICK {s} {s} :{s}", .{ chan, nick, reason });
+                try self.bot.enqueueLine(.server, kick_line);
+                return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
+            } else if (std.mem.eql(u8, path, "/api/ctcp")) {
+                var tbuf: [128]u8 = undefined;
+                var kbuf: [64]u8 = undefined;
+                var abuf: [256]u8 = undefined;
+                const target = jsonExtractStr(body, "target", &tbuf) orelse jsonExtractStr(body, "nick", &tbuf) orelse jsonExtractStr(body, "channel", &tbuf) orelse "";
+                const ctcp_cmd = jsonExtractStr(body, "ctcp", &kbuf) orelse jsonExtractStr(body, "command", &kbuf) orelse "VERSION";
+                const ctcp_arg = jsonExtractStr(body, "args", &abuf) orelse jsonExtractStr(body, "message", &abuf) orelse "";
+                var line_buf: [512]u8 = undefined;
+                const line = if (ctcp_arg.len > 0)
+                    try std.fmt.bufPrint(&line_buf, "PRIVMSG {s} :\x01{s} {s}\x01", .{ target, ctcp_cmd, ctcp_arg })
+                else
+                    try std.fmt.bufPrint(&line_buf, "PRIVMSG {s} :\x01{s}\x01", .{ target, ctcp_cmd });
+                try self.bot.enqueueLine(.server, line);
+                return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
+            } else if (std.mem.eql(u8, path, "/api/join") or std.mem.eql(u8, path, "/api/part") or std.mem.eql(u8, path, "/api/nick") or std.mem.eql(u8, path, "/api/topic") or std.mem.eql(u8, path, "/api/mode") or std.mem.eql(u8, path, "/api/kick") or std.mem.eql(u8, path, "/api/ban") or std.mem.eql(u8, path, "/api/unban") or std.mem.eql(u8, path, "/api/op") or std.mem.eql(u8, path, "/api/deop") or std.mem.eql(u8, path, "/api/voice") or std.mem.eql(u8, path, "/api/devoice") or std.mem.eql(u8, path, "/api/invite")) {
                 var cbuf: [128]u8 = undefined;
                 var nbuf: [128]u8 = undefined;
                 var rbuf: [256]u8 = undefined;
@@ -669,15 +744,19 @@ pub const WebUiServer = struct {
                 var cbuf: [512]u8 = undefined;
                 const code = jsonExtractStr(body, "code", &cbuf) orelse jsonExtractStr(body, "command", &cbuf) orelse "";
                 if (self.bot.hooks.eval_script_fn) |ef| {
+                    var jb: std.ArrayList(u8) = .empty;
+                    defer jb.deinit(self.allocator);
                     const out = ef(self.bot.hooks.ctx, self.allocator, code) catch |err| {
-                        const er = try std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
-                        defer self.allocator.free(er);
-                        return sendJson(c, self.allocator, 200, "OK", er);
+                        try jb.appendSlice(self.allocator, "{\"ok\":false,\"error\":\"");
+                        try appendJsonEscaped(&jb, self.allocator, @errorName(err));
+                        try jb.appendSlice(self.allocator, "\"}");
+                        return sendJson(c, self.allocator, 200, "OK", jb.items);
                     };
                     defer self.allocator.free(out);
-                    const ok = try std.fmt.allocPrint(self.allocator, "{{\"ok\":true,\"result\":\"{s}\"}}", .{out});
-                    defer self.allocator.free(ok);
-                    return sendJson(c, self.allocator, 200, "OK", ok);
+                    try jb.appendSlice(self.allocator, "{\"ok\":true,\"result\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, out);
+                    try jb.appendSlice(self.allocator, "\"}");
+                    return sendJson(c, self.allocator, 200, "OK", jb.items);
                 }
                 return sendJson(c, self.allocator, 200, "OK", "{\"ok\":false,\"error\":\"no script engine\"}");
             } else if (std.mem.eql(u8, path, "/api/save")) {
@@ -697,15 +776,16 @@ pub const WebUiServer = struct {
                 self.bot.die_reason = try self.bot.allocator.dupe(u8, "WebUI /api/die");
                 return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
             } else if (std.mem.eql(u8, path, "/api/jump")) {
-                if (self.bot.hooks.jump_fn) |jf| jf(self.bot.hooks.ctx, "", 0, "");
+                if (self.bot.hooks.jump_fn) |jf| jf(self.bot.hooks.irc_ctx orelse self.bot.hooks.ctx, "", 0, "");
                 return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
             } else if (std.mem.eql(u8, path, "/api/loadmod") or std.mem.eql(u8, path, "/api/unloadmod")) {
                 var mbuf: [64]u8 = undefined;
                 const m = jsonExtractStr(body, "module", &mbuf) orelse "";
+                const mctx = self.bot.hooks.mod_ctx orelse self.bot.hooks.ctx;
                 if (std.mem.eql(u8, path, "/api/loadmod")) {
-                    if (self.bot.hooks.load_module_fn) |lf| try lf(self.bot.hooks.ctx, m);
+                    if (self.bot.hooks.load_module_fn) |lf| try lf(mctx, m);
                 } else {
-                    if (self.bot.hooks.unload_module_fn) |uf| try uf(self.bot.hooks.ctx, m);
+                    if (self.bot.hooks.unload_module_fn) |uf| try uf(mctx, m);
                 }
                 return sendJson(c, self.allocator, 200, "OK", "{\"ok\":true}");
             }
@@ -739,7 +819,9 @@ pub const WebUiServer = struct {
                 if (self.use_tls) {
                     if (self.tls_ctx) |tctx| {
                         // C Eggdrop quirk (`src/dcc.c:1377`): reset SSL context before WebUI handshake.
-                        tls_stream = try net.tls_stream.TlsStream.initServer(self.allocator, tctx, .{});
+                        tls_stream = try net.tls_stream.TlsStream.initServer(self.allocator, tctx, .{
+                            .request_client_cert = (self.bot.config.ssl.verify_clients != 0),
+                        });
                     }
                 }
                 const c = try self.allocator.create(WebClient);
@@ -830,6 +912,7 @@ pub const WebUiServer = struct {
             if (c.state == .websocket) {
                 while (decodeWsFrameAlloc(self.allocator, &c.rx_buf) catch null) |frame| {
                     defer self.allocator.free(frame.payload);
+                    if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 120); // HOOK_WEBUI_UNFRAME
                     if (frame.opcode == 0x8) {
                         c.state = .closing;
                         break;
@@ -839,10 +922,11 @@ pub const WebUiServer = struct {
                         defer self.allocator.free(pong);
                         try c.sendBytes(pong);
                     } else if (frame.opcode == 0x1) {
-                        const ack = try std.fmt.allocPrint(self.allocator, "{{\"type\":\"echo\",\"msg\":\"{s}\"}}", .{frame.payload});
+                        const ack = try handleWsCommandAlloc(self, frame.payload);
                         defer self.allocator.free(ack);
                         const out_f = try encodeWsTextFrameAlloc(self.allocator, ack);
                         defer self.allocator.free(out_f);
+                        if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 119); // HOOK_WEBUI_FRAME
                         try c.sendBytes(out_f);
                     }
                 }
@@ -919,3 +1003,251 @@ pub fn urlDecodeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     }
     return out.toOwnedSlice(allocator);
 }
+
+pub fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+                try out.print(allocator, "\\u{x:0>4}", .{ch});
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+}
+
+fn handleWsCommandAlloc(self: *WebUiServer, payload: []const u8) ![]u8 {
+    const trimmed = core.misc.rmSpace(payload);
+    var jb: std.ArrayList(u8) = .empty;
+    errdefer jb.deinit(self.allocator);
+
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        var tbuf: [32]u8 = undefined;
+        const kind = jsonExtractStr(trimmed, "type", &tbuf) orelse "";
+        if (std.mem.eql(u8, kind, "ping")) {
+            return self.allocator.dupe(u8, "{\"type\":\"pong\"}");
+        } else if (std.mem.eql(u8, kind, "tcl")) {
+            var cbuf: [1024]u8 = undefined;
+            const code = jsonExtractStr(trimmed, "code", &cbuf) orelse jsonExtractStr(trimmed, "cmd", &cbuf) orelse "";
+            if (self.bot.hooks.eval_script_fn) |ef| {
+                const res = ef(self.bot.hooks.ctx, self.allocator, code) catch |err| {
+                    try jb.appendSlice(self.allocator, "{\"type\":\"tcl_result\",\"ok\":false,\"error\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, @errorName(err));
+                    try jb.appendSlice(self.allocator, "\"}");
+                    return jb.toOwnedSlice(self.allocator);
+                };
+                defer self.allocator.free(res);
+                try jb.appendSlice(self.allocator, "{\"type\":\"tcl_result\",\"ok\":true,\"result\":\"");
+                try appendJsonEscaped(&jb, self.allocator, res);
+                try jb.appendSlice(self.allocator, "\"}");
+                return jb.toOwnedSlice(self.allocator);
+            }
+            return self.allocator.dupe(u8, "{\"type\":\"tcl_result\",\"ok\":false,\"error\":\"no script engine\"}");
+        } else if (std.mem.eql(u8, kind, "cmd")) {
+            var lbuf: [512]u8 = undefined;
+            const line = jsonExtractStr(trimmed, "line", &lbuf) orelse "";
+            if (self.bot.hooks.dcc_call_fn) |df| {
+                const args = [_]script.egg_api.EggValue{
+                    .{ .integer = 0 },
+                    .{ .string = @constCast(line) },
+                };
+                var dv = df(self.bot.hooks.dcc_ctx orelse self.bot.hooks.ctx, self.allocator, "dccsimul", &args) catch |err| {
+                    try jb.appendSlice(self.allocator, "{\"type\":\"cmd_result\",\"ok\":false,\"error\":\"");
+                    try appendJsonEscaped(&jb, self.allocator, @errorName(err));
+                    try jb.appendSlice(self.allocator, "\"}");
+                    return jb.toOwnedSlice(self.allocator);
+                };
+                defer dv.deinit(self.allocator);
+                const s = try dv.toStringAlloc(self.allocator);
+                defer self.allocator.free(s);
+                try jb.appendSlice(self.allocator, "{\"type\":\"cmd_result\",\"ok\":true,\"result\":\"");
+                try appendJsonEscaped(&jb, self.allocator, s);
+                try jb.appendSlice(self.allocator, "\"}");
+                return jb.toOwnedSlice(self.allocator);
+            }
+            return self.allocator.dupe(u8, "{\"type\":\"cmd_result\",\"ok\":true,\"result\":\"dispatched\"}");
+        }
+    }
+
+    if (trimmed.len > 1 and trimmed[0] == '.') {
+        if (self.bot.hooks.dcc_call_fn) |df| {
+            const args = [_]script.egg_api.EggValue{
+                .{ .integer = 0 },
+                .{ .string = @constCast(trimmed) },
+            };
+            var dv = df(self.bot.hooks.dcc_ctx orelse self.bot.hooks.ctx, self.allocator, "dccsimul", &args) catch |err| {
+                try jb.appendSlice(self.allocator, "{\"type\":\"cmd_result\",\"ok\":false,\"error\":\"");
+                try appendJsonEscaped(&jb, self.allocator, @errorName(err));
+                try jb.appendSlice(self.allocator, "\"}");
+                return jb.toOwnedSlice(self.allocator);
+            };
+            defer dv.deinit(self.allocator);
+            const s = try dv.toStringAlloc(self.allocator);
+            defer self.allocator.free(s);
+            try jb.appendSlice(self.allocator, "{\"type\":\"cmd_result\",\"ok\":true,\"result\":\"");
+            try appendJsonEscaped(&jb, self.allocator, s);
+            try jb.appendSlice(self.allocator, "\"}");
+            return jb.toOwnedSlice(self.allocator);
+        }
+    }
+
+    try jb.appendSlice(self.allocator, "{\"type\":\"echo\",\"msg\":\"");
+    try appendJsonEscaped(&jb, self.allocator, payload);
+    try jb.appendSlice(self.allocator, "\"}");
+    return jb.toOwnedSlice(self.allocator);
+}
+
+pub const DASHBOARD_HTML =
+    \\<!doctype html>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width,initial-scale=1">
+    \\<title>Zigdrop WebUI</title>
+    \\<style>
+    \\body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0f1419;color:#e6edf3}
+    \\header{display:flex;justify-content:space-between;align-items:center;padding:12px 20px;background:#161b22;border-bottom:1px solid #30363d}
+    \\.brand{font-weight:700;font-size:18px;color:#58a6ff}.meta{font-size:13px;color:#8b949e}
+    \\main{max-width:1100px;margin:20px auto;padding:0 16px}
+    \\.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:16px;margin-bottom:16px}
+    \\.tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+    \\button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}
+    \\button:hover{background:#30363d}button.primary{background:#238636;border-color:#2ea043}
+    \\input,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px}
+    \\table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px;border-bottom:1px solid #21262d}
+    \\.logs{height:260px;overflow-y:auto;background:#0d1117;padding:10px;border-radius:6px;font-family:monospace;font-size:12px;white-space:pre-wrap}
+    \\.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.hidden{display:none}
+    \\</style>
+    \\</head>
+    \\<body>
+    \\<header>
+    \\  <div><span class="brand">Zigdrop WebUI</span> <span id="hdr-meta" class="meta">Disconnected</span></div>
+    \\  <div id="hdr-actions" class="row hidden">
+    \\    <button onclick="apiPost('/api/save',{})">Save</button>
+    \\    <button onclick="apiPost('/api/rehash',{})">Rehash</button>
+    \\    <button onclick="apiPost('/api/jump',{})">Jump</button>
+    \\    <button onclick="logout()">Logout</button>
+    \\  </div>
+    \\</header>
+    \\<main>
+    \\  <div id="login-card" class="card">
+    \\    <h3>Sign In</h3>
+    \\    <div class="row">
+    \\      <input id="l-user" placeholder="Handle" value="admin">
+    \\      <input id="l-pass" type="password" placeholder="Password">
+    \\      <button class="primary" onclick="login()">Login</button>
+    \\    </div>
+    \\    <div id="l-err" class="meta"></div>
+    \\  </div>
+    \\  <div id="app" class="hidden">
+    \\    <div class="tabs">
+    \\      <button onclick="showTab('channels')">Channels</button>
+    \\      <button onclick="showTab('users')">Users</button>
+    \\      <button onclick="showTab('logs')">Logs</button>
+    \\      <button onclick="showTab('console')">Partyline / Console</button>
+    \\      <button onclick="showTab('tcl')">Tcl Eval</button>
+    \\      <button onclick="showTab('modules')">Modules</button>
+    \\      <button onclick="refreshAll()">Refresh</button>
+    \\    </div>
+    \\    <div id="tab-channels" class="card">
+    \\      <h3>Channels</h3>
+    \\      <div class="row"><input id="ch-join" placeholder="#channel"><button onclick="joinChan()">Join</button></div>
+    \\      <table><thead><tr><th>Channel</th><th>Modes</th><th>Actions</th></tr></thead><tbody id="tb-chans"></tbody></table>
+    \\    </div>
+    \\    <div id="tab-users" class="card hidden">
+    \\      <h3>Users</h3>
+    \\      <div class="row"><input id="u-hand" placeholder="Handle"><input id="u-host" placeholder="nick!user@host"><button onclick="addUser()">Add</button></div>
+    \\      <table><thead><tr><th>Handle</th><th>Flags</th><th>Hosts</th><th>Actions</th></tr></thead><tbody id="tb-users"></tbody></table>
+    \\    </div>
+    \\    <div id="tab-logs" class="card hidden">
+    \\      <h3>Live Logs</h3>
+    \\      <div id="log-box" class="logs"></div>
+    \\    </div>
+    \\    <div id="tab-console" class="card hidden">
+    \\      <h3>Partyline / WebSocket Console</h3>
+    \\      <div id="ws-out" class="logs"></div>
+    \\      <div class="row" style="margin-top:8px"><input id="ws-in" style="flex:1" placeholder=".status or command"><button class="primary" onclick="sendWsCmd()">Send</button></div>
+    \\    </div>
+    \\    <div id="tab-tcl" class="card hidden">
+    \\      <h3>Tcl Console</h3>
+    \\      <div class="row"><input id="tcl-in" style="flex:1" placeholder="info tclversion"><button class="primary" onclick="runTcl()">Run</button></div>
+    \\      <pre id="tcl-out" class="logs"></pre>
+    \\    </div>
+    \\    <div id="tab-modules" class="card hidden">
+    \\      <h3>Loaded Modules</h3>
+    \\      <div class="row"><input id="mod-name" placeholder="module"><button onclick="loadMod(1)">Load</button><button onclick="loadMod(0)">Unload</button></div>
+    \\      <ul id="mod-list"></ul>
+    \\    </div>
+    \\  </div>
+    \\</main>
+    \\<script>
+    \\let tok = localStorage.getItem('zd_tok') || '';
+    \\let ws = null;
+    \\async function api(path, opts={}) {
+    \\  opts.headers = Object.assign({'Authorization':'Bearer '+tok,'Content-Type':'application/json'}, opts.headers||{});
+    \\  const r = await fetch(path, opts);
+    \\  if (r.status === 401) { logout(); throw new Error('unauthorized'); }
+    \\  return r.json();
+    \\}
+    \\async function apiPost(path, data) { return api(path, {method:'POST', body:JSON.stringify(data)}); }
+    \\async function login() {
+    \\  const r = await fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'},
+    \\    body:JSON.stringify({user:document.getElementById('l-user').value, password:document.getElementById('l-pass').value})});
+    \\  const d = await r.json();
+    \\  if (!d.ok) { document.getElementById('l-err').textContent = d.error || 'Login failed'; return; }
+    \\  tok = d.token; localStorage.setItem('zd_tok', tok); initApp();
+    \\}
+    \\function logout() {
+    \\  tok = ''; localStorage.removeItem('zd_tok'); if (ws) ws.close();
+    \\  document.getElementById('login-card').classList.remove('hidden');
+    \\  document.getElementById('app').classList.add('hidden');
+    \\  document.getElementById('hdr-actions').classList.add('hidden');
+    \\}
+    \\function showTab(name) {
+    \\  for (const t of ['channels','users','logs','console','tcl','modules'])
+    \\    document.getElementById('tab-'+t).classList.toggle('hidden', t !== name);
+    \\}
+    \\async function refreshAll() {
+    \\  const st = await api('/api/status');
+    \\  document.getElementById('hdr-meta').textContent = `${st.botnick} @ ${st.server||'offline'} | ${st.channels} chans | ${st.users} users`;
+    \\  const ch = await api('/api/channels');
+    \\  document.getElementById('tb-chans').innerHTML = ch.channels.map(c =>
+    \\    `<tr><td>${c.name}</td><td>${c.modes}</td><td><button onclick="apiPost('/api/part',{channel:'${c.name}'})">Part</button></td></tr>`).join('');
+    \\  const us = await api('/api/users');
+    \\  document.getElementById('tb-users').innerHTML = us.users.map(u =>
+    \\    `<tr><td>${u.handle}</td><td>${u.flags}</td><td>${u.hosts}</td><td><button onclick="delUser('${u.handle}')">Del</button></td></tr>`).join('');
+    \\  const lg = await api('/api/logs');
+    \\  document.getElementById('log-box').textContent = lg.logs.map(l => `[${l.chan}] ${l.msg}`).join('\n');
+    \\  const md = await api('/api/modules');
+    \\  document.getElementById('mod-list').innerHTML = md.modules.map(m => `<li>${m}</li>`).join('');
+    \\}
+    \\function connectWs() {
+    \\  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    \\  ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(tok)}`);
+    \\  ws.onmessage = ev => {
+    \\    const d = JSON.parse(ev.data);
+    \\    if (d.type === 'log') document.getElementById('log-box').textContent += `\n[${d.chan}] ${d.msg}`;
+    \\    else document.getElementById('ws-out').textContent += '\n' + ev.data;
+    \\  };
+    \\}
+    \\function sendWsCmd() { if (ws) ws.send(JSON.stringify({type:'cmd', line:document.getElementById('ws-in').value})); }
+    \\async function joinChan() { await apiPost('/api/join',{channel:document.getElementById('ch-join').value}); refreshAll(); }
+    \\async function addUser() { await apiPost('/api/users',{handle:document.getElementById('u-hand').value,host:document.getElementById('u-host').value}); refreshAll(); }
+    \\async function delUser(h) { await api('/api/users/'+encodeURIComponent(h),{method:'DELETE'}); refreshAll(); }
+    \\async function runTcl() { const d = await apiPost('/api/tcl',{code:document.getElementById('tcl-in').value}); document.getElementById('tcl-out').textContent = JSON.stringify(d,null,2); }
+    \\async function loadMod(add) { await apiPost(add?'/api/loadmod':'/api/unloadmod',{module:document.getElementById('mod-name').value}); refreshAll(); }
+    \\function initApp() {
+    \\  document.getElementById('login-card').classList.add('hidden');
+    \\  document.getElementById('app').classList.remove('hidden');
+    \\  document.getElementById('hdr-actions').classList.remove('hidden');
+    \\  refreshAll(); connectWs();
+    \\}
+    \\if (tok) initApp().catch(()=>{});
+    \\</script>
+    \\</body>
+    \\</html>
+;

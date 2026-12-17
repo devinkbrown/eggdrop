@@ -27,11 +27,13 @@ pub const MIN_UFFEATURE_VER: u32 = 1050200;
 pub const UFF_EXEMPT: u32 = 0x01;
 pub const UFF_INVITE: u32 = 0x02;
 pub const UFF_OVERRIDE: u32 = 0x04;
-pub const UFF_ALL: u32 = UFF_EXEMPT | UFF_INVITE | UFF_OVERRIDE;
+pub const UFF_COMPRESS: u32 = 0x08;
+pub const UFF_ALL: u32 = UFF_EXEMPT | UFF_INVITE | UFF_OVERRIDE | UFF_COMPRESS;
 
 pub const ShareState = enum {
     idle,
     offered,
+    resync_wait,
     sending_userfile,
     receiving_userfile,
     synced,
@@ -59,6 +61,7 @@ pub const SharePeer = struct {
     proto_ver: u32 = 1,
     uff_flags: u32 = UFF_ALL,
     state: ShareState = .idle,
+    rx_compressed: bool = false,
     rx_userfile: std.ArrayList(u8) = .empty,
     rx_frame_buf: std.ArrayList(u8) = .empty,
 
@@ -131,10 +134,15 @@ pub const ShareEngine = struct {
         const vmsg = try std.fmt.allocPrint(self.allocator, "s v {d} {d}", .{ SHARE_PROTO_VERSION, peer.uff_flags });
         defer self.allocator.free(vmsg);
         try send_fn(ctx, vmsg);
-        try send_fn(ctx, "s feats exempt invite override");
+        try send_fn(ctx, "s feats exempt invite override compress");
         if ((peer.bot_flags & core.flags.BOT_AGGRESSIVE) != 0) {
-            peer.state = .offered;
-            try send_fn(ctx, "s u?");
+            if (self.hasFreshResyncFor(peer.bot_nick)) {
+                peer.state = .resync_wait;
+                try send_fn(ctx, "s r?");
+            } else {
+                peer.state = .offered;
+                try send_fn(ctx, "s u?");
+            }
         }
     }
 
@@ -147,9 +155,10 @@ pub const ShareEngine = struct {
         ctx: ?*anyopaque,
     ) !void {
         if (raw_msg.len > MAX_SHARE_FRAME) return;
+        if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 106); // HOOK_SHAREIN
         var rest = core.misc.rmSpace(raw_msg);
 
-        // Inside `receiving_userfile`, lines prefixed with `|` are raw `#4v:` snapshot chunks until `e`.
+        // Inside `receiving_userfile`, `uf` lines are raw `#4v:` lines and `uz` lines are base64 gzip chunks until `e`.
         if (peer.state == .receiving_userfile) {
             if (std.mem.eql(u8, rest, "e")) {
                 try self.finishReceiveUserfile(peer);
@@ -159,6 +168,15 @@ pub const ShareEngine = struct {
             if (std.mem.startsWith(u8, rest, "uf ")) {
                 try peer.rx_userfile.appendSlice(self.allocator, rest[3..]);
                 try peer.rx_userfile.append(self.allocator, '\n');
+                return;
+            }
+            if (std.mem.startsWith(u8, rest, "uz ")) {
+                const b64 = core.misc.rmSpace(rest[3..]);
+                const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidCompressedShareData;
+                const old_len = peer.rx_userfile.items.len;
+                try peer.rx_userfile.resize(self.allocator, old_len + dec_len);
+                std.base64.standard.Decoder.decode(peer.rx_userfile.items[old_len..], b64) catch return error.InvalidCompressedShareData;
+                peer.rx_compressed = true;
                 return;
             }
         }
@@ -175,6 +193,7 @@ pub const ShareEngine = struct {
             if (std.mem.indexOf(u8, par, "exempt") != null) peer.uff_flags |= UFF_EXEMPT;
             if (std.mem.indexOf(u8, par, "invite") != null) peer.uff_flags |= UFF_INVITE;
             if (std.mem.indexOf(u8, par, "override") != null) peer.uff_flags |= UFF_OVERRIDE;
+            if (std.mem.indexOf(u8, par, "compress") != null) peer.uff_flags |= UFF_COMPRESS;
         } else if (std.mem.eql(u8, code, "u?")) {
             if (!canShareWith(peer.bot_flags)) {
                 try send_fn(ctx, "s un Not sharing with you");
@@ -184,25 +203,37 @@ pub const ShareEngine = struct {
             try self.sendFullUserfile(peer, send_fn, ctx);
         } else if (std.mem.eql(u8, code, "uy")) {
             peer.rx_userfile.clearRetainingCapacity();
+            peer.rx_compressed = false;
             peer.state = .receiving_userfile;
         } else if (std.mem.eql(u8, code, "us")) {
             peer.rx_userfile.clearRetainingCapacity();
+            const mode_flag = std.fmt.parseUnsigned(u32, par, 10) catch 0;
+            peer.rx_compressed = (mode_flag != 0);
             peer.state = .receiving_userfile;
         } else if (std.mem.eql(u8, code, "!")) {
             peer.state = .synced;
         } else if (std.mem.eql(u8, code, "un")) {
             peer.state = .idle;
         } else if (std.mem.eql(u8, code, "r?")) {
-            if (self.allow_resync) {
+            if (self.allow_resync and self.hasFreshResyncFor(peer.bot_nick)) {
                 try send_fn(ctx, "s r!");
                 try self.flushResyncFor(peer.bot_nick, send_fn, ctx);
+                peer.state = .synced;
             } else {
+                self.discardResyncFor(peer.bot_nick);
                 try send_fn(ctx, "s rn");
             }
         } else if (std.mem.eql(u8, code, "r!")) {
+            try self.flushResyncFor(peer.bot_nick, send_fn, ctx);
             peer.state = .synced;
         } else if (std.mem.eql(u8, code, "rn")) {
-            peer.state = .idle;
+            self.discardResyncFor(peer.bot_nick);
+            if ((peer.bot_flags & core.flags.BOT_AGGRESSIVE) != 0) {
+                peer.state = .offered;
+                try send_fn(ctx, "s u?");
+            } else {
+                peer.state = .idle;
+            }
         } else {
             try self.applyShareDelta(peer, code, par);
         }
@@ -210,7 +241,7 @@ pub const ShareEngine = struct {
 
     pub fn sendFullUserfile(self: *ShareEngine, peer: *SharePeer, send_fn: SendLineFn, ctx: ?*anyopaque) !void {
         peer.state = .sending_userfile;
-        try send_fn(ctx, "s us 0");
+        if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 105); // HOOK_SHAREOUT
 
         const uf = try self.bot.users.writeUserfileV4(
             self.allocator,
@@ -219,6 +250,28 @@ pub const ShareEngine = struct {
         );
         defer self.allocator.free(uf);
 
+        if ((peer.uff_flags & UFF_COMPRESS) != 0 and uf.len > 0) {
+            const gz = try compressGzipAlloc(self.allocator, uf);
+            defer self.allocator.free(gz);
+            try send_fn(ctx, "s us 1");
+            const enc_len = std.base64.standard.Encoder.calcSize(gz.len);
+            const b64 = try self.allocator.alloc(u8, enc_len);
+            defer self.allocator.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, gz);
+            var off: usize = 0;
+            while (off < b64.len) {
+                const chunk_end = @min(off + 16384, b64.len);
+                const msg = try std.fmt.allocPrint(self.allocator, "s uz {s}", .{b64[off..chunk_end]});
+                defer self.allocator.free(msg);
+                try send_fn(ctx, msg);
+                off = chunk_end;
+            }
+            try send_fn(ctx, "s e");
+            peer.state = .synced;
+            return;
+        }
+
+        try send_fn(ctx, "s us 0");
         var it = std.mem.splitScalar(u8, uf, '\n');
         while (it.next()) |line| {
             const clean = std.mem.trimEnd(u8, line, "\r");
@@ -234,11 +287,19 @@ pub const ShareEngine = struct {
     fn finishReceiveUserfile(self: *ShareEngine, peer: *SharePeer) !void {
         if ((peer.bot_flags & core.flags.BOT_SHUSER) == 0 and (peer.bot_flags & core.flags.BOT_GLOBAL) == 0) {
             peer.state = .synced;
+            peer.rx_compressed = false;
             peer.rx_userfile.clearRetainingCapacity();
             return;
         }
-        // Preserve local unshared/bot entries if BOT_SHUSER isn't mirroring everything, or apply full `#4v:` snapshot.
-        try self.bot.users.readUserfileV4(peer.rx_userfile.items, self.bot.channels);
+        if (peer.rx_compressed) {
+            const plain = try decompressGzipAlloc(self.allocator, peer.rx_userfile.items);
+            defer self.allocator.free(plain);
+            try self.bot.users.readUserfileV4(plain, self.bot.channels);
+        } else {
+            // Preserve local unshared/bot entries if BOT_SHUSER isn't mirroring everything, or apply full `#4v:` snapshot.
+            try self.bot.users.readUserfileV4(peer.rx_userfile.items, self.bot.channels);
+        }
+        peer.rx_compressed = false;
         peer.rx_userfile.clearRetainingCapacity();
         peer.state = .synced;
     }
@@ -406,10 +467,20 @@ pub const ShareEngine = struct {
             if (!sh_chans) return;
             const chan = core.misc.newSplit(&rest);
             _ = try self.bot.channels.addChannel(chan);
-        } else if (std.mem.eql(u8, code, "c")) {
+        } else if (std.mem.eql(u8, code, "-chan") or std.mem.eql(u8, code, "dc")) {
+            if (!sh_chans) return;
+            const chan = core.misc.newSplit(&rest);
+            _ = self.bot.channels.removeChannel(chan);
+        } else if (std.mem.eql(u8, code, "chpass")) {
             if (!sh_users) return;
             const handle = core.misc.newSplit(&rest);
-            const field = core.misc.newSplit(&rest);
+            const val = core.misc.rmSpace(rest);
+            const u = self.bot.users.getByHandle(handle) orelse return;
+            try u.setOptStr(&u.pass2, if (val.len > 0 and !std.mem.eql(u8, val, "-")) val else null, false);
+        } else if (std.mem.eql(u8, code, "c") or std.mem.eql(u8, code, "chchinfo")) {
+            if (!sh_users) return;
+            const handle = core.misc.newSplit(&rest);
+            const field = if (std.mem.eql(u8, code, "chchinfo")) "info" else core.misc.newSplit(&rest);
             const val = core.misc.rmSpace(rest);
             const u = self.bot.users.getByHandle(handle) orelse return;
             if (std.mem.eql(u8, field, "info")) {
@@ -417,7 +488,56 @@ pub const ShareEngine = struct {
             } else if (std.mem.eql(u8, field, "comment")) {
                 try u.setOptStr(&u.comment, if (val.len > 0) val else null, false);
             } else if (std.mem.eql(u8, field, "pass")) {
-                try u.setOptStr(&u.pass2, if (val.len > 0) val else null, false);
+                try u.setOptStr(&u.pass2, if (val.len > 0 and !std.mem.eql(u8, val, "-")) val else null, false);
+            }
+        }
+    }
+
+    pub fn beginResyncFor(self: *ShareEngine, bot_nick: []const u8) !void {
+        if (!self.allow_resync) return;
+        const now_s = self.bot.nowSeconds();
+        for (self.resync_bufs.items) |*rb| {
+            if (std.ascii.eqlIgnoreCase(rb.bot_nick, bot_nick)) {
+                rb.created_at = now_s;
+                for (rb.deltas.items) |d| self.allocator.free(d);
+                rb.deltas.clearRetainingCapacity();
+                return;
+            }
+        }
+        try self.resync_bufs.append(self.allocator, .{
+            .bot_nick = try self.allocator.dupe(u8, bot_nick),
+            .created_at = now_s,
+        });
+    }
+
+    pub fn hasFreshResyncFor(self: *const ShareEngine, bot_nick: []const u8) bool {
+        if (!self.allow_resync) return false;
+        const now_s = self.bot.nowSeconds();
+        for (self.resync_bufs.items) |rb| {
+            if (std.ascii.eqlIgnoreCase(rb.bot_nick, bot_nick)) {
+                return (now_s - rb.created_at) <= self.resync_time_s;
+            }
+        }
+        return false;
+    }
+
+    pub fn discardResyncFor(self: *ShareEngine, bot_nick: []const u8) void {
+        for (self.resync_bufs.items, 0..) |*rb, idx| {
+            if (std.ascii.eqlIgnoreCase(rb.bot_nick, bot_nick)) {
+                var old = self.resync_bufs.orderedRemove(idx);
+                old.deinit(self.allocator);
+                return;
+            }
+        }
+    }
+
+    pub fn queueDeltaToActiveResyncs(self: *ShareEngine, delta_line: []const u8) void {
+        if (!self.allow_resync) return;
+        const now_s = self.bot.nowSeconds();
+        for (self.resync_bufs.items) |*rb| {
+            if ((now_s - rb.created_at) <= self.resync_time_s) {
+                const dup = self.allocator.dupe(u8, delta_line) catch continue;
+                rb.deltas.append(self.allocator, dup) catch self.allocator.free(dup);
             }
         }
     }
@@ -443,7 +563,15 @@ pub const ShareEngine = struct {
         for (self.resync_bufs.items, 0..) |*rb, idx| {
             if (std.ascii.eqlIgnoreCase(rb.bot_nick, bot_nick)) {
                 if ((now_s - rb.created_at) <= self.resync_time_s) {
-                    for (rb.deltas.items) |d| try send_fn(ctx, d);
+                    if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 105); // HOOK_SHAREOUT
+                    for (rb.deltas.items) |d| {
+                        const msg = if (std.mem.startsWith(u8, d, "s "))
+                            try self.allocator.dupe(u8, d)
+                        else
+                            try std.fmt.allocPrint(self.allocator, "s {s}", .{d});
+                        defer self.allocator.free(msg);
+                        try send_fn(ctx, msg);
+                    }
                 }
                 var old = self.resync_bufs.orderedRemove(idx);
                 old.deinit(self.allocator);
@@ -452,6 +580,31 @@ pub const ShareEngine = struct {
         }
     }
 };
+
+fn compressGzipAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    errdefer aw.deinit();
+    try aw.writer.ensureUnusedCapacity(64);
+    const wbuf = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(wbuf);
+    const comp = try allocator.create(std.compress.flate.Compress);
+    defer allocator.destroy(comp);
+    comp.* = try std.compress.flate.Compress.init(&aw.writer, wbuf, .gzip, .default);
+    try comp.writer.writeAll(data);
+    try comp.finish();
+    return try aw.toOwnedSlice();
+}
+
+fn decompressGzipAlloc(allocator: std.mem.Allocator, gz: []const u8) ![]u8 {
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    errdefer aw.deinit();
+    var in_r: std.Io.Reader = .fixed(gz);
+    const dec = try allocator.create(std.compress.flate.Decompress);
+    defer allocator.destroy(dec);
+    dec.* = .init(&in_r, .gzip, &.{});
+    _ = try dec.reader.streamRemaining(&aw.writer);
+    return try aw.toOwnedSlice();
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -479,4 +632,92 @@ test "Share v2 length-prefixed framing roundtrip" {
     defer a.free(out2);
     try std.testing.expectEqualStrings("+h Alice alice!*@trusted", out2);
     try std.testing.expectEqual(@as(usize, 0), rx.items.len);
+}
+
+test "ShareEngine gzip compressed userfile roundtrip and resync buffering" {
+    const a = std.testing.allocator;
+    const config_mod = @import("../config/root.zig");
+    const net = @import("../net/root.zig");
+
+    var cfg1 = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg1.deinit();
+    var users1 = store.userdb.UserDb.init(a);
+    defer users1.deinit();
+    var chans1 = store.channels.ChannelDb.init(a);
+    defer chans1.deinit();
+    var timers1 = core.timers.TimerManager.init(a);
+    defer timers1.deinit();
+    var logger1 = core.logging.Logger.init(a);
+    defer logger1.deinit();
+    var binds1 = try script.binds.BindRegistry.initDefaults(a);
+    defer binds1.deinit();
+    var tr1 = net.socket.TrafficStats{};
+    var bot1 = try script.egg_api.BotState.init(a, &cfg1, &users1, &chans1, &timers1, &logger1, &binds1, &tr1);
+    defer bot1.deinit();
+    const alice = try users1.addUser("Alice", "*!*alice@trusted.org", core.flags.USER_MASTER);
+    _ = alice;
+
+    var cfg2 = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg2.deinit();
+    var users2 = store.userdb.UserDb.init(a);
+    defer users2.deinit();
+    var chans2 = store.channels.ChannelDb.init(a);
+    defer chans2.deinit();
+    var timers2 = core.timers.TimerManager.init(a);
+    defer timers2.deinit();
+    var logger2 = core.logging.Logger.init(a);
+    defer logger2.deinit();
+    var binds2 = try script.binds.BindRegistry.initDefaults(a);
+    defer binds2.deinit();
+    var tr2 = net.socket.TrafficStats{};
+    var bot2 = try script.egg_api.BotState.init(a, &cfg2, &users2, &chans2, &timers2, &logger2, &binds2, &tr2);
+    defer bot2.deinit();
+
+    var eng1 = ShareEngine.init(a, &bot1);
+    defer eng1.deinit();
+    var eng2 = ShareEngine.init(a, &bot2);
+    defer eng2.deinit();
+
+    const Collect = struct {
+        alloc: std.mem.Allocator,
+        lines: std.ArrayList([]u8) = .empty,
+        fn push(ctx: ?*anyopaque, line: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try self.lines.append(self.alloc, try self.alloc.dupe(u8, line));
+        }
+        fn deinit(self: *@This()) void {
+            for (self.lines.items) |l| self.alloc.free(l);
+            self.lines.deinit(self.alloc);
+        }
+    };
+    var col = Collect{ .alloc = a };
+    defer col.deinit();
+
+    const share_flags = core.flags.BOT_SHARE | core.flags.BOT_SHUSER | core.flags.BOT_GLOBAL;
+    var p1 = try SharePeer.init(a, "Bot2", share_flags);
+    defer p1.deinit();
+    p1.uff_flags = UFF_ALL;
+    try eng1.sendFullUserfile(&p1, Collect.push, &col);
+    try std.testing.expect(col.lines.items.len >= 3);
+    try std.testing.expectEqualStrings("s us 1", col.lines.items[0]);
+
+    var p2 = try SharePeer.init(a, "Bot1", share_flags);
+    defer p2.deinit();
+    var replies = Collect{ .alloc = a };
+    defer replies.deinit();
+    for (col.lines.items) |l| {
+        try eng2.handleShareCommand(&p2, l[2..], Collect.push, &replies);
+    }
+    try std.testing.expect(users2.getByHandle("Alice") != null);
+    try std.testing.expectEqual(ShareState.synced, p2.state);
+
+    // Resync buffer flow
+    try eng1.beginResyncFor("Bot2");
+    eng1.queueDeltaToActiveResyncs("n Bob - o");
+    var r_out = Collect{ .alloc = a };
+    defer r_out.deinit();
+    try eng1.handleShareCommand(&p1, "r?", Collect.push, &r_out);
+    try std.testing.expect(r_out.lines.items.len >= 2);
+    try std.testing.expectEqualStrings("s r!", r_out.lines.items[0]);
+    try std.testing.expectEqualStrings("s n Bob - o", r_out.lines.items[1]);
 }

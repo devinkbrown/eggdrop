@@ -372,9 +372,9 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
       `eggdrop*.toml` and `eggdrop*.conf` files).
       Verified (`test-core` + `test-crypto`): Debug `934 pass, 2 skip (936 total)`
       and ReleaseSafe `934 pass, 2 skip (936 total)` + `zig build` exit 0.
-- [x] **Phase 5 — Binds, Pure-Zig Tcl 8.6 Interpreter, Unified `egg_api`, Embedded CPython 3.14 Engine + `tclpython` Cross-Bridge (`zig/src/script/`)**:
-      `binds.zig` (all 66 Eggdrop bind tables, stackable/non-stackable, `flagrecOk`, `wildMatchPer`, `cronMatch`, deferred GC),
-      `egg_api.zig` (all 247 Python/Tcl commands), `tcl.zig` (pure-Zig Tcl 8.6 interpreter + step-budget sandboxing),
+- [x] **Phase 5 — Binds, Pure-Zig Tcl 9.1 Interpreter + Auto-Detected Tcl 8.x Compat, Unified `egg_api`, Embedded CPython 3.14 Engine + `tclpython` Cross-Bridge (`zig/src/script/`)**:
+      `binds.zig` (all 69 Eggdrop bind tables, stackable/non-stackable, `flagrecOk`, `wildMatchPer`, `cronMatch`, deferred GC),
+      `egg_api.zig` (all 275 Python/Tcl commands), `tcl.zig` (pure-Zig Tcl 9.1 interpreter + step-budget sandboxing) + `tcl_compat.zig` (auto-detected per-script Tcl 8.x compat layer),
       `tcl_egg.zig` (verified against real `action.fix.tcl`, `dccwhois.tcl`, `alltools.tcl`, `compat.tcl`),
       `python.zig` + `py_bridge.h` (embedded CPython 3.14 via `b.addTranslateC` + PEP 562 `eggdrop.tcl` bridge), `root.zig`.
       Verified: `test-script` (`13/13`), `test-python` (`7/7`), `test-core` Debug & ReleaseSafe (`942 pass, 2 skip (944 total)`), `zig build` exit 0.
@@ -395,7 +395,7 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
       `compat.zig` (`Function *global` 343-slot C-ABI table, variadic `dprintf`/`putlog`, `mod_malloc`/`free`/`realloc`/`strdup`, `add_builtins` bridge, `notcl_setvar`/`getvar`, `std.DynLib` `.so` `dlopen` loader verified against compiled `test/compat_demo.c`), `root.zig`.
       Verified: `test-mod` (`24/24`), `test-dcc` (`23/23`), `test-botnet` (`25/25`), `test-webui` (`24/24`), `test-irc` (`31/31`), `test-script` (`29/29`), `test-python` (`23/23`), `test-core` Debug & ReleaseSafe (`963 pass, 3 skip (966 total)`), `zig build` exit 0.
 - [x] **Phase 9 — `zigdrop` Binary + CLI/Daemon/Signal Handling + End-to-End Parity Suite (`zig/src/runtime.zig`, `zig/src/main.zig`)**:
-      `runtime.zig` (`ZigdropRuntime` unified reactor loop wiring Config, FlatFile/WalKV storage, ArmorTLS, Tcl 8.6, optional CPython 3.14, IRC/IRCv3/IRCX/SASL/Twitch, DCC/Partyline/Telnet, Botnet/Share, WebUI, and all 23 Zig modules + C-ABI `.so` loader),
+      `runtime.zig` (`ZigdropRuntime` unified reactor loop wiring Config, FlatFile/WalKV storage, ArmorTLS, Tcl 9.1 + Tcl 8.x compat, optional CPython 3.14, IRC/IRCv3/IRCX/SASL/Twitch, DCC/Partyline/Telnet, Botnet/Share, WebUI, and all 23 Zig modules + C-ABI `.so` loader),
       `main.zig` (`zigdrop` binary w/ `-h`/`--help`, `-v`/`--version`, `-n`/`-c`/`-t`/`-m`, `-w`/`--web-setup`, `--convert-conf`, `--check-config`, PID file & POSIX `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGPIPE` handlers).
       Verified: Debug, `-Denable-python=true`, and ReleaseSafe `zigdrop` binaries + CLI smoke tests (`--version`, `--help`, `--convert-conf`, `--check-config` on `.conf`/converted `.toml`/`eggdrop.toml`),
       `test-e2e` (`23/23`), `test-mod` (`24/24`), `test-dcc` (`23/23`), `test-botnet` (`25/25`), `test-webui` (`24/24`), `test-irc` (`31/31`), `test-script` (`29/29`), `test-python` (`23/23`),

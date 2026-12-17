@@ -121,6 +121,35 @@ fn tsToMillis(sec: i64, nsec: i64) i64 {
     return sec * 1000 + @divTrunc(nsec, 1_000_000);
 }
 
+fn tsToMicros(sec: i64, nsec: i64) i64 {
+    return sec * 1_000_000 + @divTrunc(nsec, 1_000);
+}
+
+/// Monotonic clock in microseconds. Never wall-clock; safe for intervals and
+/// `clock monotonic` / `tcl::timer` microsecond measurements.
+pub fn monotonicMicros() i64 {
+    switch (os_tag) {
+        .linux => {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+            return tsToMicros(@intCast(ts.sec), @intCast(ts.nsec));
+        },
+        .windows => {
+            var freq: i64 = 0;
+            var cnt: i64 = 0;
+            _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&freq);
+            _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&cnt);
+            if (freq == 0) return 0;
+            return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000, @as(i128, freq)));
+        },
+        else => {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts);
+            return tsToMicros(@intCast(ts.sec), @intCast(ts.nsec));
+        },
+    }
+}
+
 /// Wall-clock (Unix epoch) time in milliseconds. Use for timestamps a client
 /// sees (server-time tags, TIME, signon, ban set-at); NOT for intervals.
 pub fn realtimeMillis() i64 {

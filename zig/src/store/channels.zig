@@ -374,6 +374,46 @@ pub const ChannelFlags = struct {
     nodesynch: bool = false,
     static_chan: bool = false,
 
+    pub const ALL_FLAG_NAMES = [_][]const u8{
+        "enforcebans",    "dynamicbans",    "userbans",     "autoop",
+        "autohalfop",     "bitch",          "greet",        "protectops",
+        "protecthalfops", "protectfriends", "dontkickops",  "statuslog",
+        "revenge",        "revengebot",     "autovoice",    "secret",
+        "shared",         "cycle",          "seen",         "inactive",
+        "dynamicexempts", "userexempts",    "dynamicinvites", "userinvites",
+        "nodesynch",      "static",
+    };
+
+    pub fn getByName(self: *const ChannelFlags, name: []const u8) ?bool {
+        if (std.mem.eql(u8, name, "enforcebans")) return self.enforcebans;
+        if (std.mem.eql(u8, name, "dynamicbans")) return self.dynamicbans;
+        if (std.mem.eql(u8, name, "userbans")) return self.userbans;
+        if (std.mem.eql(u8, name, "autoop")) return self.autoop;
+        if (std.mem.eql(u8, name, "autohalfop")) return self.autohalfop;
+        if (std.mem.eql(u8, name, "bitch")) return self.bitch;
+        if (std.mem.eql(u8, name, "greet")) return self.greet;
+        if (std.mem.eql(u8, name, "protectops")) return self.protectops;
+        if (std.mem.eql(u8, name, "protecthalfops")) return self.protecthalfops;
+        if (std.mem.eql(u8, name, "protectfriends")) return self.protectfriends;
+        if (std.mem.eql(u8, name, "dontkickops")) return self.dontkickops;
+        if (std.mem.eql(u8, name, "statuslog")) return self.statuslog;
+        if (std.mem.eql(u8, name, "revenge")) return self.revenge;
+        if (std.mem.eql(u8, name, "revengebot")) return self.revengebot;
+        if (std.mem.eql(u8, name, "autovoice")) return self.autovoice;
+        if (std.mem.eql(u8, name, "secret")) return self.secret;
+        if (std.mem.eql(u8, name, "shared")) return self.shared;
+        if (std.mem.eql(u8, name, "cycle")) return self.cycle;
+        if (std.mem.eql(u8, name, "seen")) return self.seen;
+        if (std.mem.eql(u8, name, "inactive")) return self.inactive;
+        if (std.mem.eql(u8, name, "dynamicexempts")) return self.dynamicexempts;
+        if (std.mem.eql(u8, name, "userexempts")) return self.userexempts;
+        if (std.mem.eql(u8, name, "dynamicinvites")) return self.dynamicinvites;
+        if (std.mem.eql(u8, name, "userinvites")) return self.userinvites;
+        if (std.mem.eql(u8, name, "nodesynch")) return self.nodesynch;
+        if (std.mem.eql(u8, name, "static")) return self.static_chan;
+        return null;
+    }
+
     pub fn setByName(self: *ChannelFlags, name: []const u8, val: bool) bool {
         if (std.mem.eql(u8, name, "enforcebans")) {
             self.enforcebans = val;

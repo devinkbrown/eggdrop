@@ -65,5 +65,5 @@ Zigdrop supports **TOML** (primary) and **legacy `.conf` (Tcl)** formats out of 
 - `[webui]`: `enabled`, `listen`, `port`, `tls`, `user`, `password` (see [WEBUI.md](WEBUI.md)).
 - `[crypto]`: `pbkdf2_method`, `pbkdf2_rounds`, `blowfish_use_mode`, `remove_pass`.
 - `[scripts]`: `load = ["scripts/alltools.tcl", "scripts/action.fix.tcl"]` (`.tcl` and `.py` files auto-detected).
-- `[tcl]`: `commands = [...]` (one-line startup commands executed after config parse).
+- `[tcl]`: `compat_mode` (`"auto"`, `"tcl9_strict"`, or `"tcl8"`), `legacy_scripts` (paths forced into a scoped Tcl 8.x compatibility block), `commands = [...]` (one-line startup commands executed after config parse), and `code = """..."""` (multi-line startup Tcl block). Legacy `.conf` files can also use `set tcl-compat-mode auto|tcl9_strict|tcl8`.
 - `[help]`: `load = ["userinfo.help"]`.

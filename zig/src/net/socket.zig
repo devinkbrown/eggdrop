@@ -197,6 +197,33 @@ pub const ListenerSocket = struct {
         return .{ .fd = fd, .port = peer.port };
     }
 
+    pub fn parsePortRange(spec: []const u8) ?struct { min: u16, max: u16 } {
+        const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        const sep = std.mem.indexOfAny(u8, trimmed, ":-") orelse {
+            const p = std.fmt.parseUnsigned(u16, trimmed, 10) catch return null;
+            if (p == 0) return null;
+            return .{ .min = p, .max = p };
+        };
+        const p1 = std.fmt.parseUnsigned(u16, std.mem.trim(u8, trimmed[0..sep], " \t"), 10) catch return null;
+        const p2 = std.fmt.parseUnsigned(u16, std.mem.trim(u8, trimmed[sep + 1 ..], " \t"), 10) catch return null;
+        if (p1 == 0 or p2 < p1) return null;
+        return .{ .min = p1, .max = p2 };
+    }
+
+    pub fn bindInRange(ip: cidr.IpAddr, range_spec: []const u8, fallback_port: u16, backlog: u31) !ListenerSocket {
+        if (parsePortRange(range_spec)) |r| {
+            var p: u32 = r.min;
+            while (p <= r.max) : (p += 1) {
+                if (bindAndListen(ip, @intCast(p), backlog)) |sock| {
+                    return sock;
+                } else |_| {}
+            }
+            return error.AddressInUse;
+        }
+        return bindAndListen(ip, fallback_port, backlog);
+    }
+
     pub fn deinit(self: *ListenerSocket) void {
         if (self.fd >= 0) {
             closeFd(self.fd);
@@ -231,6 +258,27 @@ pub const ListenerSocket = struct {
         return .{ .fd = cfd, .peer = peer };
     }
 };
+
+pub fn selectLocalBind(remote_ip: cidr.IpAddr, vhost4: []const u8, vhost6: []const u8) ?cidr.IpAddr {
+    switch (remote_ip) {
+        .v4 => {
+            if (vhost4.len == 0) return null;
+            const parsed = cidr.IpAddr.parse(vhost4) orelse return null;
+            return switch (parsed) {
+                .v4 => parsed,
+                .v6 => null,
+            };
+        },
+        .v6 => {
+            if (vhost6.len == 0) return null;
+            const parsed = cidr.IpAddr.parse(vhost6) orelse return null;
+            return switch (parsed) {
+                .v6 => parsed,
+                .v4 => null,
+            };
+        },
+    }
+}
 
 pub fn connectNonBlocking(ip: cidr.IpAddr, port: u16, local_bind: ?cidr.IpAddr) !struct { fd: std.posix.fd_t, connected: bool } {
     const family: u32 = switch (ip) {
@@ -331,6 +379,7 @@ pub fn sendToNonBlocking(fd: std.posix.fd_t, ip: cidr.IpAddr, port: u16, data: [
             .SUCCESS => return @intCast(rc),
             .AGAIN => return null,
             .INTR => continue,
+            .NETUNREACH, .HOSTUNREACH, .ACCES, .PERM => return error.NetworkUnreachable,
             else => |e| return std.posix.unexpectedErrno(e),
         }
     }
@@ -500,4 +549,38 @@ test "LineBuffer max line length and TrafficStats" {
     ts.resetDaily();
     try std.testing.expectEqual(@as(u64, 0), ts.irc.in_today);
     try std.testing.expectEqual(@as(u64, 100), ts.irc.in_total);
+}
+
+test "ListenerSocket parsePortRange and bindInRange" {
+    const r1 = ListenerSocket.parsePortRange("41000-41010").?;
+    try std.testing.expectEqual(@as(u16, 41000), r1.min);
+    try std.testing.expectEqual(@as(u16, 41010), r1.max);
+    const r2 = ListenerSocket.parsePortRange("41020:41030").?;
+    try std.testing.expectEqual(@as(u16, 41020), r2.min);
+    try std.testing.expectEqual(@as(u16, 41030), r2.max);
+    try std.testing.expect(ListenerSocket.parsePortRange("bad") == null);
+
+    var sock = try ListenerSocket.bindInRange(cidr.IpAddr.parse("127.0.0.1").?, "41100-41120", 0, 4);
+    defer sock.deinit();
+    try std.testing.expect(sock.port >= 41100 and sock.port <= 41120);
+}
+
+test "selectLocalBind chooses matching IPv4/IPv6 vhost and rejects wrong-family bindings" {
+    const v4_dst = cidr.IpAddr.parse("93.184.216.34").?;
+    const v6_dst = cidr.IpAddr.parse("2001:db8::1").?;
+
+    // Dual-stack both set
+    const b4 = selectLocalBind(v4_dst, "192.0.2.10", "2001:db8::10").?;
+    try std.testing.expect(b4 == .v4);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 10 }, b4.v4);
+
+    const b6 = selectLocalBind(v6_dst, "192.0.2.10", "2001:db8::10").?;
+    try std.testing.expect(b6 == .v6);
+    try std.testing.expectEqual(@as(u8, 0x20), b6.v6[0]);
+
+    // Wrong-family only or empty returns null cleanly
+    try std.testing.expect(selectLocalBind(v6_dst, "192.0.2.10", "") == null);
+    try std.testing.expect(selectLocalBind(v4_dst, "", "2001:db8::10") == null);
+    try std.testing.expect(selectLocalBind(v4_dst, "2001:db8::10", "2001:db8::10") == null);
+    try std.testing.expect(selectLocalBind(v6_dst, "192.0.2.10", "192.0.2.10") == null);
 }

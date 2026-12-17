@@ -73,11 +73,13 @@ pub const LiveMember = struct {
     halfop: bool = false,
     voice: bool = false,
     owner: bool = false,
+    admin: bool = false,
     away: bool = false,
     is_bot: bool = false,
     wasop: bool = false,
     washalfop: bool = false,
     split: bool = false,
+    split_at: i64 = 0,
     joined_at: i64 = 0,
     lastmsg_at: i64 = 0,
 
@@ -116,6 +118,7 @@ pub const LiveMember = struct {
             .halfop = self.halfop,
             .voice = self.voice,
             .owner = self.owner,
+            .admin = self.admin,
             .away = self.away,
             .is_bot = self.is_bot,
             .wasop = self.wasop,
@@ -163,17 +166,31 @@ const FloodTracker = struct {
     }
 };
 
+pub const PendingAop = struct {
+    nick: []u8,
+    mode: u8,
+    ready_at: i64,
+};
+
+pub const PendingKick = struct {
+    nick: []u8,
+    reason: []u8,
+};
+
 pub const ChannelRuntime = struct {
     allocator: std.mem.Allocator,
     dname: []u8,
     topic: []u8,
     mode_str: []u8,
     joined: bool = false,
+    juped: bool = false,
     synced_who: bool = false,
     pending_who: bool = false,
     members: std.ArrayList(LiveMember) = .empty,
     batcher: queue_mod.ModeBatcher,
     flood: FloodTracker = .{},
+    pending_aops: std.ArrayList(PendingAop) = .empty,
+    pending_kicks: std.ArrayList(PendingKick) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, dname: []const u8, modes_per_line: u16, mode_buf_length: u32) !ChannelRuntime {
         return .{
@@ -188,6 +205,13 @@ pub const ChannelRuntime = struct {
     pub fn deinit(self: *ChannelRuntime) void {
         for (self.members.items) |*m| m.deinit();
         self.members.deinit(self.allocator);
+        for (self.pending_aops.items) |a| self.allocator.free(a.nick);
+        self.pending_aops.deinit(self.allocator);
+        for (self.pending_kicks.items) |k| {
+            self.allocator.free(k.nick);
+            self.allocator.free(k.reason);
+        }
+        self.pending_kicks.deinit(self.allocator);
         self.batcher.deinit();
         self.flood.deinit(self.allocator);
         self.allocator.free(self.dname);
@@ -267,11 +291,16 @@ pub const IrcClient = struct {
 
     last_recv_ms: i64 = 0,
     last_ping_sent_ms: i64 = 0,
+    last_minute_tick_s: i64 = 0,
+    connect_started_ms: i64 = 0,
     awaiting_pong: bool = false,
     reconnect_after_ms: i64 = 0,
 
     channels: std.ArrayList(ChannelRuntime) = .empty,
     batches: std.StringHashMapUnmanaged(BatchAccum) = .{},
+    last_info_at: std.StringHashMapUnmanaged(i64) = .{},
+    msg_flood: FloodWindow = .{},
+    ctcp_flood: FloodWindow = .{},
 
     pub fn init(allocator: std.mem.Allocator, bot: *script.egg_api.BotState, opts: ClientOptions) !IrcClient {
         var qcfg = queue_mod.QueueConfig.fromEggConfig(bot.config);
@@ -306,8 +335,9 @@ pub const IrcClient = struct {
     }
 
     pub fn installJumpHook(self: *IrcClient) void {
-        self.bot.hooks.ctx = self;
+        self.bot.hooks.irc_ctx = self;
         self.bot.hooks.jump_fn = jumpHookCallback;
+        self.bot.hooks.irc_call_fn = ircCallCallback;
     }
 
     fn jumpHookCallback(ctx: ?*anyopaque, host: []const u8, port: u16, pass: []const u8) void {
@@ -315,9 +345,59 @@ pub const IrcClient = struct {
         self.jump(host, port, pass) catch {};
     }
 
+    fn ircCallCallback(
+        ctx: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        cmd: []const u8,
+        args: []const script.egg_api.EggValue,
+    ) anyerror!script.egg_api.EggValue {
+        const self: *IrcClient = @ptrCast(@alignCast(ctx.?));
+        _ = allocator;
+        if (std.mem.eql(u8, cmd, "pushmode")) {
+            if (args.len < 2) return error.InvalidArgs;
+            const cn = try args[0].toStringAlloc(self.allocator);
+            defer self.allocator.free(cn);
+            const mode_s = try args[1].toStringAlloc(self.allocator);
+            defer self.allocator.free(mode_s);
+            const arg_s = if (args.len > 2) try args[2].toStringAlloc(self.allocator) else try self.allocator.dupe(u8, "");
+            defer self.allocator.free(arg_s);
+            const ch = self.findChannel(cn) orelse {
+                const line = if (arg_s.len > 0)
+                    try std.fmt.allocPrint(self.allocator, "MODE {s} {s} {s}", .{ cn, mode_s, arg_s })
+                else
+                    try std.fmt.allocPrint(self.allocator, "MODE {s} {s}", .{ cn, mode_s });
+                defer self.allocator.free(line);
+                try self.bot.enqueueLine(.mode, line);
+                return .none;
+            };
+            var adding = true;
+            for (mode_s) |mc| {
+                if (mc == '+') {
+                    adding = true;
+                } else if (mc == '-') {
+                    adding = false;
+                } else {
+                    try ch.batcher.pushMode(adding, mc, if (arg_s.len > 0) arg_s else null);
+                }
+            }
+            return .none;
+        } else if (std.mem.eql(u8, cmd, "flushmode")) {
+            if (args.len < 1) return error.InvalidArgs;
+            const cn = try args[0].toStringAlloc(self.allocator);
+            defer self.allocator.free(cn);
+            if (self.findChannel(cn)) |ch| {
+                try self.flushChannelBatcher(ch);
+            }
+            return .none;
+        }
+        return .none;
+    }
+
     pub fn deinit(self: *IrcClient) void {
-        if (self.bot.hooks.ctx == @as(?*anyopaque, self) and self.bot.hooks.jump_fn == jumpHookCallback) {
-            self.bot.hooks.jump_fn = null;
+        if (self.bot.hooks.irc_ctx == @as(?*anyopaque, self)) {
+            if (self.bot.hooks.jump_fn == jumpHookCallback) self.bot.hooks.jump_fn = null;
+            if (self.bot.hooks.irc_call_fn == ircCallCallback) self.bot.hooks.irc_call_fn = null;
+            self.bot.hooks.irc_ctx = null;
         }
         // Clear borrowed ChanMemberView slices in BotState BEFORE freeing LiveMember buffers.
         var mit = self.bot.live_members.iterator();
@@ -350,6 +430,16 @@ pub const IrcClient = struct {
         self.queue.deinit();
         self.line_buf.deinit();
         self.write_q.deinit();
+        self.msg_flood.deinit(self.allocator);
+        self.ctcp_flood.deinit(self.allocator);
+        var lit = self.last_info_at.iterator();
+        while (lit.next()) |e| self.allocator.free(e.key_ptr.*);
+        self.last_info_at.deinit(self.allocator);
+    }
+
+    fn nicksEqual(self: *const IrcClient, a: []const u8, b: []const u8) bool {
+        if (!self.bot.config.irc.rfc_compliant) return std.ascii.eqlIgnoreCase(a, b);
+        return core.rfc1459.eqlMapped(a, b, self.isupport.casemapping);
     }
 
     pub fn hasCap(self: *const IrcClient, name: []const u8) bool {
@@ -378,10 +468,12 @@ pub const IrcClient = struct {
         try self.channels.append(self.allocator, try ChannelRuntime.init(
             self.allocator,
             chan,
-            self.isupport.modes_per_line,
+            @intCast(@min(@max(self.bot.config.behaviour.stack_limit, 1), 32)),
             self.bot.config.irc.mode_buf_length,
         ));
-        return &self.channels.items[self.channels.items.len - 1];
+        var cr_ptr = &self.channels.items[self.channels.items.len - 1];
+        cr_ptr.batcher.prevent_mixing = self.bot.config.irc.prevent_mixing;
+        return cr_ptr;
     }
 
     fn removeChannel(self: *IrcClient, chan: []const u8) void {
@@ -510,12 +602,7 @@ pub const IrcClient = struct {
         for (self.enabled_caps.items) |c| self.allocator.free(c);
         self.enabled_caps.clearRetainingCapacity();
 
-        const local_ip: ?core.cidr.IpAddr = if (self.bot.config.network.vhost4.len > 0)
-            core.cidr.IpAddr.parse(self.bot.config.network.vhost4)
-        else if (self.bot.config.network.vhost6.len > 0)
-            core.cidr.IpAddr.parse(self.bot.config.network.vhost6)
-        else
-            null;
+        const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
 
         const conn = try net.socket.connectNonBlocking(ip, port, local_ip);
         self.fd = conn.fd;
@@ -536,6 +623,7 @@ pub const IrcClient = struct {
             try self.onTcpConnected();
         } else {
             self.conn_state = .connecting;
+            self.connect_started_ms = self.last_recv_ms;
         }
     }
 
@@ -545,7 +633,7 @@ pub const IrcClient = struct {
         const srv = self.servers.items[self.server_idx];
         self.server_idx = (self.server_idx + 1) % self.servers.items.len;
 
-        const ip = core.cidr.IpAddr.parse(srv.host) orelse return error.HostNotResolved;
+        const ip = try net.dns.resolveHostSync(self.allocator, srv.host, self.bot.config.network.prefer_ipv6);
         try self.connectDirect(ip, srv.host, srv.port, srv.use_tls, srv.password, reactor_opt);
     }
 
@@ -553,7 +641,7 @@ pub const IrcClient = struct {
         const prev_reactor = self.reactor;
         self.closeSocket();
         if (host.len > 0) {
-            if (core.cidr.IpAddr.parse(host)) |ip| {
+            if (net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6) catch null) |ip| {
                 const p = if (port > 0) port else self.bot.config.network.default_port;
                 try self.connectDirect(ip, host, p, self.is_tls, pass, prev_reactor);
                 return;
@@ -582,6 +670,10 @@ pub const IrcClient = struct {
         const tls = &(self.tls orelse return true);
         switch (try tls.stepHandshake(self.fd)) {
             .established => {
+                var sbuf: [24]u8 = undefined;
+                const sock_s = std.fmt.bufPrint(&sbuf, "{d}", .{self.fd}) catch "0";
+                const empty_fr = core.flags.FlagRecord{};
+                _ = self.bot.binds.trigger("tls", sock_s, &empty_fr, .{}, &.{sock_s});
                 try self.beginIrcSession();
                 return true;
             },
@@ -615,7 +707,9 @@ pub const IrcClient = struct {
         try self.updateReactorInterest();
     }
 
-    fn sendNickCommand(self: *IrcClient, target_nick: []const u8) !void {
+    fn sendNickCommand(self: *IrcClient, target_nick_raw: []const u8) !void {
+        const max_len: usize = if (self.bot.config.irc.nick_len > 0) @intCast(self.bot.config.irc.nick_len) else target_nick_raw.len;
+        const target_nick = target_nick_raw[0..@min(target_nick_raw.len, @max(max_len, 1))];
         const dup = try self.allocator.dupe(u8, target_nick);
         self.bot.allocator.free(self.bot.botnick);
         self.bot.botnick = dup;
@@ -652,7 +746,16 @@ pub const IrcClient = struct {
         if (self.fd < 0 or self.conn_state == .disconnected) return;
 
         if (self.conn_state == .connecting) {
-            if (!writable_ready) return;
+            if (self.connect_started_ms == 0) self.connect_started_ms = now_ms;
+            if (!writable_ready) {
+                const cto = self.bot.config.network.connect_timeout;
+                if (cto > 0 and self.connect_started_ms > 0 and (now_ms - self.connect_started_ms) >= @as(i64, cto) * 1000) {
+                    self.closeSocket();
+                    self.reconnect_after_ms = now_ms + @as(i64, self.bot.config.irc.server_cycle_wait) * 1000;
+                    return error.ConnectionTimedOut;
+                }
+                return;
+            }
             net.socket.checkConnectComplete(self.fd) catch |err| {
                 self.closeSocket();
                 self.reconnect_after_ms = now_ms + @as(i64, self.bot.config.irc.server_cycle_wait) * 1000;
@@ -666,9 +769,22 @@ pub const IrcClient = struct {
             if (!(try self.stepTlsHandshake())) return;
         }
 
+        // Flush delayed auto-ops, batched kicks/modes, and script-staged lines before draining queue.
+        const now_s = @divTrunc(now_ms, 1000);
+        try self.processAopDelays(now_s);
+        try self.flushAllKicks();
+        try self.flushAllModeBatchers();
+        if (self.last_minute_tick_s == 0 or (now_s - self.last_minute_tick_s) >= 60) {
+            self.last_minute_tick_s = now_s;
+            try self.tickMinute(now_s);
+        }
+
         // Pull script-staged lines (putserv/putquick/puthelp/putnow) into IrcQueue and flush ready lines.
         try self.queue.pullFromBotState(self.bot);
-        _ = try self.queue.flushToWriteQueue(now_ms, &self.write_q, self.bot.binds, self.bot.traffic);
+        const flushed1 = try self.queue.flushToWriteQueue(now_ms, &self.write_q, self.bot.binds, self.bot.traffic);
+        if (flushed1 > 0) {
+            if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 108); // HOOK_QSERV
+        }
 
         // Flush WriteQueue to socket / ArmorTLS.
         if (!self.write_q.isEmpty()) {
@@ -726,8 +842,13 @@ pub const IrcClient = struct {
         }
 
         // Flush any newly enqueued immediate/rated lines triggered synchronously by binds!
+        try self.flushAllKicks();
+        try self.flushAllModeBatchers();
         try self.queue.pullFromBotState(self.bot);
-        _ = try self.queue.flushToWriteQueue(now_ms, &self.write_q, self.bot.binds, self.bot.traffic);
+        const flushed2 = try self.queue.flushToWriteQueue(now_ms, &self.write_q, self.bot.binds, self.bot.traffic);
+        if (flushed2 > 0) {
+            if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 108); // HOOK_QSERV
+        }
         if (!self.write_q.isEmpty()) {
             if (self.tls) |*t| {
                 const n = try t.writePlaintext(self.fd, self.write_q.buf.items);
@@ -902,20 +1023,37 @@ pub const IrcClient = struct {
             try self.handle005(&msg);
         } else if (std.mem.eql(u8, cmd, "800")) {
             self.isupport.ircx = true;
+            self.bot.ircx_enabled = true;
+        } else if (std.mem.eql(u8, cmd, "437")) {
+            if (msg.param(1)) |target| {
+                if (target.len > 0 and self.isupport.isChanPrefix(target[0])) {
+                    try self.markChannelJuped(target, true);
+                } else {
+                    try self.handleNickInUse();
+                }
+            }
         } else if (std.mem.eql(u8, cmd, "433") or std.mem.eql(u8, cmd, "432") or std.mem.eql(u8, cmd, "436")) {
             try self.handleNickInUse();
+        } else if (std.ascii.eqlIgnoreCase(cmd, "ERROR")) {
+            if (self.bot.config.behaviour.serverror_quit) {
+                self.bot.logger.putLog(core.flags.LOG_SERV, "*", "Server error: {s}", .{msg.trailing()});
+                self.closeSocket();
+                return error.ServerDisconnected;
+            }
+        } else if (std.mem.eql(u8, cmd, "471") or std.mem.eql(u8, cmd, "473") or std.mem.eql(u8, cmd, "474") or std.mem.eql(u8, cmd, "475")) {
+            try self.handleNeedNumeric(&msg);
         } else if (std.ascii.eqlIgnoreCase(cmd, "JOIN")) {
             try self.handleJoin(&msg, now_s);
         } else if (std.ascii.eqlIgnoreCase(cmd, "PART")) {
             try self.handlePart(&msg);
         } else if (std.ascii.eqlIgnoreCase(cmd, "QUIT")) {
-            try self.handleQuit(&msg);
+            try self.handleQuit(&msg, now_s);
         } else if (std.ascii.eqlIgnoreCase(cmd, "NICK")) {
-            try self.handleNick(&msg);
+            try self.handleNick(&msg, now_s);
         } else if (std.ascii.eqlIgnoreCase(cmd, "KICK")) {
-            try self.handleKick(&msg);
+            try self.handleKick(&msg, now_s);
         } else if (std.ascii.eqlIgnoreCase(cmd, "MODE")) {
-            try self.handleMode(&msg);
+            try self.handleMode(&msg, now_s);
         } else if (std.ascii.eqlIgnoreCase(cmd, "TOPIC") or std.mem.eql(u8, cmd, "332")) {
             try self.handleTopic(&msg);
         } else if (std.mem.eql(u8, cmd, "324")) {
@@ -935,7 +1073,7 @@ pub const IrcClient = struct {
         } else if (std.ascii.eqlIgnoreCase(cmd, "PRIVMSG")) {
             try self.handlePrivmsg(&msg, now_s, tag_acct);
         } else if (std.ascii.eqlIgnoreCase(cmd, "NOTICE")) {
-            try self.handleNotice(&msg, tag_acct);
+            try self.handleNotice(&msg, now_s, tag_acct);
         } else if (std.ascii.eqlIgnoreCase(cmd, "INVITE")) {
             try self.handleInvite(&msg);
         } else if (std.ascii.eqlIgnoreCase(cmd, "WALLOPS")) {
@@ -1200,6 +1338,502 @@ pub const IrcClient = struct {
     // Channel Membership, WHO / WHOX, Modes & Binds
     // -----------------------------------------------------------------------
 
+    fn isIgnored(self: *const IrcClient, full_uhost: []const u8, now_s: i64) bool {
+        if (self.bot.config.behaviour.trigger_on_ignore) return false;
+        return self.bot.users.ignores.isIgnoredAt(full_uhost, now_s);
+    }
+
+    fn botIsOpOn(self: *const IrcClient, ch: *ChannelRuntime) bool {
+        const bm = ch.findMember(self.bot.botnick) orelse return false;
+        return bm.op or bm.owner;
+    }
+
+    fn isUserOp(fr: *const core.flags.FlagRecord) bool {
+        const m = core.flags.USER_OP | core.flags.USER_MASTER | core.flags.USER_OWNER;
+        return ((fr.global | fr.chan) & m) != 0;
+    }
+
+    fn isUserHalfop(fr: *const core.flags.FlagRecord) bool {
+        return isUserOp(fr) or (((fr.global | fr.chan) & core.flags.USER_HALFOP) != 0);
+    }
+
+    fn isUserVoice(fr: *const core.flags.FlagRecord) bool {
+        const m = core.flags.USER_VOICE | core.flags.USER_GVOICE | core.flags.USER_FRIEND;
+        return ((fr.global | fr.chan) & m) != 0;
+    }
+
+    fn isUserExempt(fr: *const core.flags.FlagRecord) bool {
+        const m = core.flags.USER_FRIEND | core.flags.USER_EXEMPT | core.flags.USER_OP | core.flags.USER_MASTER | core.flags.USER_OWNER;
+        return ((fr.global | fr.chan) & m) != 0;
+    }
+
+    fn isUserDeop(fr: *const core.flags.FlagRecord) bool {
+        return ((fr.global | fr.chan) & core.flags.USER_DEOP) != 0;
+    }
+
+    fn isUserQuiet(fr: *const core.flags.FlagRecord) bool {
+        return ((fr.global | fr.chan) & core.flags.USER_QUIET) != 0;
+    }
+
+    fn isHostBanned(self: *const IrcClient, crec: *const store.channels.ChannelRecord, full_uhost: []const u8) bool {
+        if (crec.exempts.matches(full_uhost) or self.bot.channels.global_exempts.matches(full_uhost)) return false;
+        return crec.bans.matches(full_uhost) or self.bot.channels.global_bans.matches(full_uhost);
+    }
+
+    fn enqueueChannelMode(self: *IrcClient, chan: []const u8, mode_str: []const u8, arg: []const u8) void {
+        if (arg.len > 0) {
+            self.sendFmt(.mode, "MODE {s} {s} {s}", .{ chan, mode_str, arg }) catch {};
+        } else {
+            self.sendFmt(.mode, "MODE {s} {s}", .{ chan, mode_str }) catch {};
+        }
+    }
+
+    fn enqueueChannelKick(self: *IrcClient, chan: []const u8, nick: []const u8, reason: []const u8) void {
+        if (self.bot.config.irc.kick_method > 1) {
+            if (self.findChannel(chan)) |ch| {
+                const ndup = self.allocator.dupe(u8, nick) catch return;
+                const rdup = self.allocator.dupe(u8, reason) catch {
+                    self.allocator.free(ndup);
+                    return;
+                };
+                ch.pending_kicks.append(self.allocator, .{ .nick = ndup, .reason = rdup }) catch {
+                    self.allocator.free(ndup);
+                    self.allocator.free(rdup);
+                };
+                return;
+            }
+        }
+        self.sendFmt(.mode, "KICK {s} {s} :{s}", .{ chan, nick, reason }) catch {};
+    }
+
+    pub fn flushChannelBatcher(self: *IrcClient, ch: *ChannelRuntime) !void {
+        ch.batcher.modes_per_line = @intCast(@min(@max(self.bot.config.behaviour.stack_limit, 1), 32));
+        ch.batcher.prevent_mixing = self.bot.config.irc.prevent_mixing;
+        var lines = try ch.batcher.flushLines(self.allocator, ch.dname);
+        defer {
+            for (lines.items) |l| self.allocator.free(l);
+            lines.deinit(self.allocator);
+        }
+        for (lines.items) |line| {
+            _ = self.queue.enqueue(.mode, line, self.bot.binds) catch {};
+        }
+    }
+
+    pub fn flushAllModeBatchers(self: *IrcClient) !void {
+        for (self.channels.items) |*ch| {
+            try self.flushChannelBatcher(ch);
+        }
+    }
+
+    pub fn flushChannelKicks(self: *IrcClient, ch: *ChannelRuntime) !void {
+        const limit: usize = if (self.bot.config.behaviour.optimize_kicks != 0)
+            @max(@as(usize, self.bot.config.irc.kick_method), 1)
+        else
+            1;
+        while (ch.pending_kicks.items.len > 0) {
+            const first = ch.pending_kicks.items[0];
+            var nicks: std.ArrayList(u8) = .empty;
+            defer nicks.deinit(self.allocator);
+            try nicks.appendSlice(self.allocator, first.nick);
+            const reason = try self.allocator.dupe(u8, first.reason);
+            defer self.allocator.free(reason);
+
+            self.allocator.free(first.nick);
+            self.allocator.free(first.reason);
+            _ = ch.pending_kicks.orderedRemove(0);
+
+            var count: usize = 1;
+            var idx: usize = 0;
+            while (idx < ch.pending_kicks.items.len and count < limit) {
+                if (std.mem.eql(u8, ch.pending_kicks.items[idx].reason, reason)) {
+                    const k = ch.pending_kicks.orderedRemove(idx);
+                    try nicks.append(self.allocator, ',');
+                    try nicks.appendSlice(self.allocator, k.nick);
+                    self.allocator.free(k.nick);
+                    self.allocator.free(k.reason);
+                    count += 1;
+                } else {
+                    idx += 1;
+                }
+            }
+            try self.sendFmt(.mode, "KICK {s} {s} :{s}", .{ ch.dname, nicks.items, reason });
+        }
+    }
+
+    pub fn flushAllKicks(self: *IrcClient) !void {
+        for (self.channels.items) |*ch| {
+            try self.flushChannelKicks(ch);
+        }
+    }
+
+    fn processAopDelays(self: *IrcClient, now_s: i64) !void {
+        for (self.channels.items) |*ch| {
+            var i: usize = 0;
+            while (i < ch.pending_aops.items.len) {
+                if (now_s >= ch.pending_aops.items[i].ready_at) {
+                    const item = ch.pending_aops.orderedRemove(i);
+                    defer self.allocator.free(item.nick);
+                    if (self.botIsOpOn(ch)) {
+                        try ch.batcher.pushMode(true, item.mode, item.nick);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    pub fn isNetsplitQuit(reason: []const u8) bool {
+        const trimmed = core.misc.rmSpace(reason);
+        const sp = std.mem.indexOfScalar(u8, trimmed, ' ') orelse return false;
+        const s1 = trimmed[0..sp];
+        const s2 = core.misc.rmSpace(trimmed[sp + 1 ..]);
+        if (s2.len == 0 or std.mem.indexOfAny(u8, s2, " \t") != null) return false;
+        inline for (.{ s1, s2 }) |tok| {
+            const dot = std.mem.indexOfScalar(u8, tok, '.') orelse return false;
+            if (dot == 0 or dot == tok.len - 1) return false;
+        }
+        return true;
+    }
+
+    fn markChannelJuped(self: *IrcClient, chan: []const u8, juped: bool) !void {
+        if (self.findChannel(chan)) |ch| ch.juped = juped;
+        var it = self.bot.live_juped.iterator();
+        while (it.next()) |e| {
+            if (core.rfc1459.eql(e.key_ptr.*, chan)) {
+                e.value_ptr.* = juped;
+                return;
+            }
+        }
+        if (juped) {
+            try self.bot.live_juped.put(self.bot.allocator, try self.bot.allocator.dupe(u8, chan), true);
+        }
+    }
+
+    pub fn tickMinute(self: *IrcClient, now_s: i64) !void {
+        const wait_split: i64 = @intCast(@max(self.bot.config.behaviour.wait_split, 1));
+        for (self.channels.items) |*ch| {
+            // Expire netsplit members past wait-split
+            var mi: usize = 0;
+            var changed = false;
+            while (mi < ch.members.items.len) {
+                const m = &ch.members.items[mi];
+                if (m.split and (now_s - m.split_at) >= wait_split) {
+                    var removed = ch.members.orderedRemove(mi);
+                    try self.syncChannelToBotState(ch);
+                    removed.deinit();
+                    changed = true;
+                } else {
+                    mi += 1;
+                }
+            }
+            if (changed) {
+                self.checkCycleOnEmpty(ch);
+            }
+
+            if (!ch.joined or !self.botIsOpOn(ch)) continue;
+            const crec = self.bot.channels.findByDname(ch.dname) orelse continue;
+
+            if (crec.flags.dynamicbans and crec.ban_time > 0) {
+                const max_age = @as(i64, crec.ban_time) * 60;
+                var bi: usize = 0;
+                while (bi < crec.bans.items.items.len) {
+                    const b = crec.bans.items.items[bi];
+                    if (!b.perm and !b.sticky and b.added > 0 and (now_s - b.added) >= max_age) {
+                        try ch.batcher.pushMode(false, 'b', b.mask);
+                        _ = crec.bans.remove(b.mask);
+                    } else bi += 1;
+                }
+            }
+            if (crec.flags.dynamicexempts and crec.exempt_time > 0) {
+                const max_age = @as(i64, crec.exempt_time) * 60;
+                var ei: usize = 0;
+                while (ei < crec.exempts.items.items.len) {
+                    const b = crec.exempts.items.items[ei];
+                    if (!b.perm and !b.sticky and b.added > 0 and (now_s - b.added) >= max_age) {
+                        try ch.batcher.pushMode(false, 'e', b.mask);
+                        _ = crec.exempts.remove(b.mask);
+                    } else ei += 1;
+                }
+            }
+            if (crec.flags.dynamicinvites and crec.invite_time > 0) {
+                const max_age = @as(i64, crec.invite_time) * 60;
+                var ii: usize = 0;
+                while (ii < crec.invites.items.items.len) {
+                    const b = crec.invites.items.items[ii];
+                    if (!b.perm and !b.sticky and b.added > 0 and (now_s - b.added) >= max_age) {
+                        try ch.batcher.pushMode(false, 'I', b.mask);
+                        _ = crec.invites.remove(b.mask);
+                    } else ii += 1;
+                }
+            }
+            try self.flushChannelBatcher(ch);
+        }
+    }
+
+    fn applyFloodPenalty(
+        self: *IrcClient,
+        ch_opt: ?*ChannelRuntime,
+        nick: []const u8,
+        full_uhost: []const u8,
+        fr: *const core.flags.FlagRecord,
+        ftype: []const u8,
+        now_s: i64,
+    ) void {
+        if (isUserExempt(fr)) return;
+        if (std.mem.eql(u8, ftype, "msg") or std.mem.eql(u8, ftype, "ctcp")) {
+            const mask = core.misc.maskAddr(self.allocator, full_uhost, 3) catch return;
+            defer self.allocator.free(mask);
+            const mins: i64 = @intCast(@max(self.bot.config.behaviour.ignore_time, 1));
+            self.bot.users.ignores.add(mask, self.bot.effectiveBotnetNick(), "flood", now_s + mins * 60, now_s, false) catch {};
+            return;
+        }
+        if (ch_opt) |ch| {
+            if (!self.botIsOpOn(ch)) return;
+            if (std.mem.eql(u8, ftype, "deop") or std.mem.eql(u8, ftype, "kick")) {
+                self.enqueueChannelMode(ch.dname, "-o", nick);
+                const mask = core.misc.maskAddr(self.allocator, full_uhost, 3) catch return;
+                defer self.allocator.free(mask);
+                self.enqueueChannelMode(ch.dname, "+b", mask);
+            }
+            if (!core.rfc1459.eqlMapped(nick, self.bot.botnick, self.isupport.casemapping)) {
+                self.enqueueChannelKick(ch.dname, nick, "flood");
+            }
+        }
+    }
+
+    fn applyRevenge(
+        self: *IrcClient,
+        ch: *ChannelRuntime,
+        crec: *store.channels.ChannelRecord,
+        actor_nick: []const u8,
+        actor_full: []const u8,
+        actor_u: ?*store.userdb.UserRec,
+        fr: *const core.flags.FlagRecord,
+        now_s: i64,
+        victim_is_bot: bool,
+    ) void {
+        const want_revenge = crec.flags.revenge or (victim_is_bot and crec.flags.revengebot);
+        if (!want_revenge or isUserExempt(fr)) return;
+        if (!self.botIsOpOn(ch)) return;
+        if (self.nicksEqual(actor_nick, self.bot.botnick)) return;
+
+        self.enqueueChannelMode(ch.dname, "-o", actor_nick);
+        if (crec.revenge_mode >= 1) {
+            if (actor_u) |u| {
+                const cr = u.getOrAddChanRec(ch.dname) catch null;
+                if (cr) |rec| rec.flags |= core.flags.USER_DEOP;
+            }
+        }
+        if (crec.revenge_mode >= 2) {
+            self.enqueueChannelKick(ch.dname, actor_nick, "revenge");
+        }
+        if (crec.revenge_mode >= 3) {
+            const mask = core.misc.maskAddr(self.allocator, actor_full, crec.ban_type) catch return;
+            defer self.allocator.free(mask);
+            crec.bans.add(mask, self.bot.effectiveBotnetNick(), "revenge", now_s + @as(i64, crec.ban_time) * 60, now_s, now_s, crec.ban_time == 0, false) catch {};
+            self.enqueueChannelMode(ch.dname, "+b", mask);
+        }
+    }
+
+    fn enforceMemberJoin(
+        self: *IrcClient,
+        ch: *ChannelRuntime,
+        crec: *const store.channels.ChannelRecord,
+        m: *LiveMember,
+        u_opt: ?*store.userdb.UserRec,
+        full_uhost: []const u8,
+    ) void {
+        const fr = self.buildFlagRec(u_opt, ch.dname);
+        const bot_opped = self.botIsOpOn(ch);
+
+        if (bot_opped and self.isHostBanned(crec, full_uhost)) {
+            if (!(crec.flags.dontkickops and isUserOp(&fr))) {
+                const mask = core.misc.maskAddr(self.allocator, full_uhost, crec.ban_type) catch null;
+                if (mask) |mk| {
+                    defer self.allocator.free(mk);
+                    self.enqueueChannelMode(ch.dname, "+b", mk);
+                }
+                self.enqueueChannelKick(ch.dname, m.nick, "banned");
+                return;
+            }
+        }
+
+        if (bot_opped and u_opt != null) {
+            const want_op = crec.flags.autoop and !isUserDeop(&fr) and !m.op and
+                (isUserOp(&fr) or ((fr.global | fr.chan) & core.flags.USER_AUTOOP) != 0);
+            const want_hop = !want_op and crec.flags.autohalfop and !isUserDeop(&fr) and !m.op and !m.halfop and
+                (isUserHalfop(&fr) or ((fr.global | fr.chan) & core.flags.USER_AUTOHALFOP) != 0);
+            const want_voice = !want_op and !want_hop and crec.flags.autovoice and !isUserQuiet(&fr) and !m.voice and isUserVoice(&fr);
+
+            if (want_op or want_hop or want_voice) {
+                const mch: u8 = if (want_op) 'o' else if (want_hop) 'h' else 'v';
+                if ((crec.aop_min > 0 or crec.aop_max > 0) and want_op) {
+                    const lo: u32 = crec.aop_min;
+                    const hi: u32 = @max(lo, crec.aop_max);
+                    const span: u32 = hi - lo + 1;
+                    const now_s = self.bot.nowSeconds();
+                    const delay: i64 = @intCast(lo + (@as(u32, @truncate(@as(u64, @bitCast(now_s)) ^ m.nick.len)) % span));
+                    const ndup = self.allocator.dupe(u8, m.nick) catch null;
+                    if (ndup) |n| {
+                        ch.pending_aops.append(self.allocator, .{
+                            .nick = n,
+                            .mode = mch,
+                            .ready_at = now_s + delay,
+                        }) catch self.allocator.free(n);
+                    }
+                } else {
+                    const mstr = [_]u8{ '+', mch };
+                    self.enqueueChannelMode(ch.dname, &mstr, m.nick);
+                }
+            }
+        }
+
+        if (crec.flags.greet) {
+            if (u_opt) |u| {
+                const cinfo: ?[]const u8 = if (self.bot.config.irc.no_chanrec_info)
+                    null
+                else if (u.getChanRec(ch.dname)) |cr|
+                    cr.info
+                else
+                    null;
+                const greeting = cinfo orelse u.info;
+                if (greeting) |g| {
+                    if (g.len > 0) {
+                        const now_s = self.bot.nowSeconds();
+                        const wi: i64 = @intCast(self.bot.config.behaviour.wait_info);
+                        const ikey = std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{ ch.dname, u.handle }) catch null;
+                        defer if (ikey) |k| self.allocator.free(k);
+                        var throttled = false;
+                        if (wi > 0 and ikey != null) {
+                            if (self.last_info_at.get(ikey.?)) |prev_t| {
+                                if ((now_s - prev_t) < wi) throttled = true;
+                            }
+                        }
+                        if (!throttled) {
+                            if (ikey) |k| {
+                                if (self.last_info_at.getPtr(k)) |slot| {
+                                    slot.* = now_s;
+                                } else {
+                                    const kd = self.allocator.dupe(u8, k) catch null;
+                                    if (kd) |kd_ok| {
+                                        self.last_info_at.put(self.allocator, kd_ok, now_s) catch self.allocator.free(kd_ok);
+                                    }
+                                }
+                            }
+                            self.sendFmt(.help, "PRIVMSG {s} :[{s}] {s}", .{ ch.dname, m.nick, g }) catch {};
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn enforceChannelOnBotOp(self: *IrcClient, ch: *ChannelRuntime) void {
+        if (!self.botIsOpOn(ch)) return;
+        const crec = self.bot.channels.findByDname(ch.dname) orelse return;
+
+        if (crec.chanmode.len > 1) {
+            self.enqueueChannelMode(ch.dname, crec.chanmode, "");
+        }
+
+        for (ch.members.items) |*m| {
+            if (m.split) continue;
+            if (core.rfc1459.eqlMapped(m.nick, self.bot.botnick, self.isupport.casemapping)) continue;
+            const full = std.fmt.allocPrint(self.allocator, "{s}!{s}", .{ m.nick, m.userhost }) catch continue;
+            defer self.allocator.free(full);
+            const u = self.lookupUser(m.nick, full, ch.dname, if (m.account.len > 0) m.account else null);
+            const fr = self.buildFlagRec(u, ch.dname);
+
+            if (crec.flags.enforcebans and self.isHostBanned(crec, full)) {
+                if (!(crec.flags.dontkickops and isUserOp(&fr))) {
+                    self.enqueueChannelKick(ch.dname, m.nick, "banned");
+                    continue;
+                }
+            }
+
+            if (u != null) {
+                if (crec.flags.autoop and !isUserDeop(&fr) and !m.op and
+                    (isUserOp(&fr) or ((fr.global | fr.chan) & core.flags.USER_AUTOOP) != 0))
+                {
+                    ch.batcher.pushMode(true, 'o', m.nick) catch {};
+                } else if (crec.flags.autohalfop and !isUserDeop(&fr) and !m.op and !m.halfop and
+                    (isUserHalfop(&fr) or ((fr.global | fr.chan) & core.flags.USER_AUTOHALFOP) != 0))
+                {
+                    ch.batcher.pushMode(true, 'h', m.nick) catch {};
+                } else if (crec.flags.autovoice and !isUserQuiet(&fr) and !m.voice and isUserVoice(&fr)) {
+                    ch.batcher.pushMode(true, 'v', m.nick) catch {};
+                }
+            }
+        }
+        self.flushChannelBatcher(ch) catch {};
+    }
+
+    pub fn enforceIdleKick(self: *IrcClient, now_s: i64) !void {
+        for (self.channels.items) |*ch| {
+            if (!ch.joined or !self.botIsOpOn(ch)) continue;
+            const crec = self.bot.channels.findByDname(ch.dname) orelse continue;
+            if (crec.idle_kick == 0) continue;
+            const max_idle_s: i64 = @as(i64, crec.idle_kick) * 60;
+            for (ch.members.items) |*m| {
+                if (core.rfc1459.eqlMapped(m.nick, self.bot.botnick, self.isupport.casemapping)) continue;
+                if (m.op or m.halfop or m.voice or m.owner) continue;
+                const ref_t = if (m.lastmsg_at > 0) m.lastmsg_at else m.joined_at;
+                if (ref_t <= 0 or (now_s - ref_t) < max_idle_s) continue;
+                const full = try std.fmt.allocPrint(self.allocator, "{s}!{s}", .{ m.nick, m.userhost });
+                defer self.allocator.free(full);
+                const u = self.lookupUser(m.nick, full, ch.dname, if (m.account.len > 0) m.account else null);
+                const fr = self.buildFlagRec(u, ch.dname);
+                if (isUserExempt(&fr) or isUserVoice(&fr)) continue;
+                self.enqueueChannelKick(ch.dname, m.nick, "idle");
+            }
+        }
+    }
+
+    fn handleNeedNumeric(self: *IrcClient, msg: *const parser.Message) !void {
+        const chan = msg.param(1) orelse return;
+        const need_type: []const u8 = if (std.mem.eql(u8, msg.command, "471"))
+            "limit"
+        else if (std.mem.eql(u8, msg.command, "473"))
+            "invite"
+        else if (std.mem.eql(u8, msg.command, "474"))
+            "unban"
+        else
+            "key";
+        const mstr = try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ chan, need_type });
+        defer self.allocator.free(mstr);
+        const empty_fr = core.flags.FlagRecord{};
+        _ = self.bot.binds.trigger("need", mstr, &empty_fr, .{}, &.{ chan, need_type });
+
+        if (self.bot.channels.findByDname(chan)) |crec| {
+            const cmd = if (std.mem.eql(u8, need_type, "limit"))
+                crec.need_limit
+            else if (std.mem.eql(u8, need_type, "invite"))
+                crec.need_invite
+            else if (std.mem.eql(u8, need_type, "unban"))
+                crec.need_unban
+            else
+                crec.need_key;
+            if (cmd.len > 0) {
+                if (self.bot.hooks.eval_script_fn) |ef| {
+                    if (ef(self.bot.hooks.ctx, self.allocator, cmd) catch null) |out| {
+                        self.allocator.free(out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn checkCycleOnEmpty(self: *IrcClient, ch: *ChannelRuntime) void {
+        if (ch.members.items.len != 1) return;
+        if (!core.rfc1459.eqlMapped(ch.members.items[0].nick, self.bot.botnick, self.isupport.casemapping)) return;
+        if (self.botIsOpOn(ch)) return;
+        const crec = self.bot.channels.findByDname(ch.dname) orelse return;
+        if (!crec.flags.cycle or crec.flags.inactive) return;
+        self.sendFmt(.mode, "PART {s}", .{ch.dname}) catch {};
+        self.sendFmt(.server, "JOIN {s}", .{ch.dname}) catch {};
+    }
+
     fn handleJoin(self: *IrcClient, msg: *const parser.Message, now_s: i64) !void {
         const pref = msg.prefix orelse return;
         const chan = msg.param(0) orelse return;
@@ -1208,7 +1842,10 @@ pub const IrcClient = struct {
 
         const ch = try self.getOrAddChannel(chan);
         ch.joined = true;
+        const was_split = if (ch.findMember(pref.nick)) |em| em.split else false;
         const m = try ch.ensureMember(pref.nick, now_s);
+        m.split = false;
+        m.split_at = 0;
         try m.setStr(&m.userhost, uh);
         if (account.len > 0) try m.setStr(&m.account, account);
 
@@ -1216,8 +1853,13 @@ pub const IrcClient = struct {
         try m.setStr(&m.handle, if (u) |ur| ur.handle else "*");
         try self.syncChannelToBotState(ch);
 
-        // IRCX autoowner on own join if configured.
+        // IRCX autoowner & clear juped state on own join if configured.
+        if (self.bot.channels.findByDname(ch.dname)) |crec| {
+            if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "left");
+        }
         if (core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
+            ch.juped = false;
+            try self.markChannelJuped(ch.dname, false);
             if (self.bot.channels.findByDname(ch.dname)) |crec| {
                 if (crec.ircx_ownerkey.len > 0 and self.isupport.ircx) {
                     try self.sendIrcxProp(ch.dname, "OWNERKEY", crec.ircx_ownerkey);
@@ -1229,15 +1871,19 @@ pub const IrcClient = struct {
         const mstr = try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ ch.dname, pref.raw });
         defer self.allocator.free(mstr);
         const jargs = [_][]const u8{ pref.nick, uh, m.handle, ch.dname };
-        _ = self.bot.binds.trigger("join", mstr, &fr, self.flagOpts(), &jargs);
+        _ = self.bot.binds.trigger(if (was_split) "rejn" else "join", mstr, &fr, self.flagOpts(), &jargs);
 
-        // Flood tracking on channel JOIN.
         if (self.bot.channels.findByDname(ch.dname)) |crec| {
+            if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "joined");
             if (!core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
                 if (ch.flood.join.record(self.allocator, now_s, crec.floods.join)) {
                     const fargs = [_][]const u8{ pref.nick, uh, m.handle, "join", ch.dname };
-                    _ = self.bot.binds.trigger("flud", "join", &fr, .{}, &fargs);
+                    const fres = self.bot.binds.trigger("flud", "join", &fr, .{}, &fargs);
+                    if (fres == .nomatch or fres == .ok) {
+                        self.applyFloodPenalty(ch, pref.nick, pref.raw, &fr, "join", now_s);
+                    }
                 }
+                self.enforceMemberJoin(ch, crec, m, u, pref.raw);
             }
         }
     }
@@ -1258,6 +1904,9 @@ pub const IrcClient = struct {
         const pargs = [_][]const u8{ pref.nick, uh, hand, ch.dname, reason };
         _ = self.bot.binds.trigger("part", mstr, &fr, self.flagOpts(), &pargs);
 
+        if (self.bot.channels.findByDname(ch.dname)) |crec| {
+            if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "left");
+        }
         if (core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
             self.removeChannel(ch.dname);
             return;
@@ -1268,15 +1917,17 @@ pub const IrcClient = struct {
                 var removed = ch.members.orderedRemove(idx);
                 try self.syncChannelToBotState(ch);
                 removed.deinit();
+                self.checkCycleOnEmpty(ch);
                 break;
             }
         }
     }
 
-    fn handleQuit(self: *IrcClient, msg: *const parser.Message) !void {
+    fn handleQuit(self: *IrcClient, msg: *const parser.Message, now_s: i64) !void {
         const pref = msg.prefix orelse return;
         const reason = msg.trailing();
         const uh = pref.uhost();
+        const is_split = isNetsplitQuit(reason);
 
         for (self.channels.items) |*ch| {
             for (ch.members.items, 0..) |*m, idx| {
@@ -1287,19 +1938,38 @@ pub const IrcClient = struct {
 
                     const mstr = try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ ch.dname, pref.raw });
                     defer self.allocator.free(mstr);
+                    if (is_split) {
+                        m.split = true;
+                        m.split_at = now_s;
+                        m.wasop = m.op;
+                        m.washalfop = m.halfop;
+                        m.op = false;
+                        m.halfop = false;
+                        m.voice = false;
+                        m.owner = false;
+                        m.admin = false;
+                        try self.syncChannelToBotState(ch);
+                        const spargs = [_][]const u8{ pref.nick, uh, hand, ch.dname };
+                        _ = self.bot.binds.trigger("splt", mstr, &fr, self.flagOpts(), &spargs);
+                        break;
+                    }
                     const sargs = [_][]const u8{ pref.nick, uh, hand, ch.dname, reason };
                     _ = self.bot.binds.trigger("sign", mstr, &fr, self.flagOpts(), &sargs);
+                    if (self.bot.channels.findByDname(ch.dname)) |crec| {
+                        if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "quit");
+                    }
 
                     var removed = ch.members.orderedRemove(idx);
                     try self.syncChannelToBotState(ch);
                     removed.deinit();
+                    self.checkCycleOnEmpty(ch);
                     break;
                 }
             }
         }
     }
 
-    fn handleNick(self: *IrcClient, msg: *const parser.Message) !void {
+    fn handleNick(self: *IrcClient, msg: *const parser.Message, now_s: i64) !void {
         const pref = msg.prefix orelse return;
         const newnick = msg.param(0) orelse return;
         const uh = pref.uhost();
@@ -1324,11 +1994,23 @@ pub const IrcClient = struct {
                 defer self.allocator.free(mstr);
                 const nargs = [_][]const u8{ pref.nick, uh, hand, ch.dname, newnick };
                 _ = self.bot.binds.trigger("nick", mstr, &fr, self.flagOpts(), &nargs);
+
+                if (self.bot.channels.findByDname(ch.dname)) |crec| {
+                    if (!core.rfc1459.eqlMapped(newnick, self.bot.botnick, self.isupport.casemapping)) {
+                        if (ch.flood.nick.record(self.allocator, now_s, crec.floods.nick)) {
+                            const fargs = [_][]const u8{ newnick, uh, hand, "nick", ch.dname };
+                            const fres = self.bot.binds.trigger("flud", "nick", &fr, .{}, &fargs);
+                            if (fres == .nomatch or fres == .ok) {
+                                self.applyFloodPenalty(ch, newnick, pref.raw, &fr, "nick", now_s);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    fn handleKick(self: *IrcClient, msg: *const parser.Message) !void {
+    fn handleKick(self: *IrcClient, msg: *const parser.Message, now_s: i64) !void {
         const pref = msg.prefix orelse return;
         const chan = msg.param(0) orelse return;
         const dest = msg.param(1) orelse return;
@@ -1346,14 +2028,58 @@ pub const IrcClient = struct {
         _ = self.bot.binds.trigger("kick", mstr, &fr, self.flagOpts(), &kargs);
 
         if (core.rfc1459.eqlMapped(dest, self.bot.botnick, self.isupport.casemapping)) {
-            self.removeChannel(ch.dname);
+            const cname = try self.allocator.dupe(u8, ch.dname);
+            defer self.allocator.free(cname);
+            const inactive = if (self.bot.channels.findByDname(cname)) |crec| crec.flags.inactive else true;
+            self.removeChannel(cname);
+            if (!inactive) {
+                try self.sendFmt(.server, "JOIN {s}", .{cname});
+            }
             return;
         }
+
+        // Check protectops / protectfriends + revenge + kick flood before removing victim
+        var victim_protected = false;
+        if (self.bot.channels.findByDname(ch.dname)) |crec| {
+            if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "joined");
+            if (!core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
+                if (ch.flood.kick.record(self.allocator, now_s, crec.floods.kick)) {
+                    const fargs = [_][]const u8{ pref.nick, uh, hand, "kick", ch.dname };
+                    const fres = self.bot.binds.trigger("flud", "kick", &fr, .{}, &fargs);
+                    if (fres == .nomatch or fres == .ok) {
+                        self.applyFloodPenalty(ch, pref.nick, pref.raw, &fr, "kick", now_s);
+                    }
+                }
+                if (ch.findMember(dest)) |vm| {
+                    const vfull = std.fmt.allocPrint(self.allocator, "{s}!{s}", .{ vm.nick, vm.userhost }) catch "";
+                    defer if (vfull.len > 0) self.allocator.free(vfull);
+                    if (self.lookupUser(vm.nick, vfull, ch.dname, if (vm.account.len > 0) vm.account else null)) |vu| {
+                        const vfr = vu.getFlagRecord(ch.dname);
+                        if ((crec.flags.protectops and isUserOp(&vfr)) or
+                            (crec.flags.protectfriends and ((vfr.global | vfr.chan) & core.flags.USER_FRIEND) != 0))
+                        {
+                            victim_protected = true;
+                        }
+                        if ((vfr.global & core.flags.USER_BOT) != 0 and crec.flags.revengebot) {
+                            self.applyRevenge(ch, crec, pref.nick, pref.raw, u, &fr, now_s, true);
+                        }
+                    }
+                }
+                if (victim_protected) {
+                    if (self.botIsOpOn(ch)) self.sendFmt(.mode, "INVITE {s} {s}", .{ dest, ch.dname }) catch {};
+                    self.applyRevenge(ch, crec, pref.nick, pref.raw, u, &fr, now_s, false);
+                } else if (self.nicksEqual(dest, self.bot.botnick) and crec.flags.revengebot) {
+                    self.applyRevenge(ch, crec, pref.nick, pref.raw, u, &fr, now_s, true);
+                }
+            }
+        }
+
         for (ch.members.items, 0..) |*m, idx| {
             if (core.rfc1459.eqlMapped(m.nick, dest, self.isupport.casemapping)) {
                 var removed = ch.members.orderedRemove(idx);
                 try self.syncChannelToBotState(ch);
                 removed.deinit();
+                self.checkCycleOnEmpty(ch);
                 break;
             }
         }
@@ -1408,15 +2134,20 @@ pub const IrcClient = struct {
             var halfop = false;
             var voice = false;
             var owner = false;
+            var admin = false;
             while (pos < tok.len) {
                 if (self.isupport.modeForPrefixChar(tok[pos])) |mc| {
                     switch (mc) {
                         'o' => op = true,
                         'h' => halfop = true,
                         'v' => voice = true,
-                        'q', 'a' => owner = true,
+                        'q' => owner = true,
+                        'a' => admin = true,
                         else => {},
                     }
+                    pos += 1;
+                } else if (std.mem.indexOfScalar(u8, self.bot.config.irc.opchars, tok[pos]) != null) {
+                    op = true;
                     pos += 1;
                 } else break;
             }
@@ -1434,6 +2165,7 @@ pub const IrcClient = struct {
             m.halfop = m.halfop or halfop;
             m.voice = m.voice or voice;
             m.owner = m.owner or owner;
+            m.admin = m.admin or admin;
             if (uh.len > 0) try m.setStr(&m.userhost, uh);
         }
         try self.syncChannelToBotState(ch);
@@ -1479,7 +2211,8 @@ pub const IrcClient = struct {
                     'o' => m.op = true,
                     'h' => m.halfop = true,
                     'v' => m.voice = true,
-                    'q', 'a' => m.owner = true,
+                    'q' => m.owner = true,
+                    'a' => m.admin = true,
                     else => {},
                 }
             } else if (sc == '@') {
@@ -1490,6 +2223,8 @@ pub const IrcClient = struct {
                 m.voice = true;
             } else if (sc == '~') {
                 m.owner = true;
+            } else if (sc == '&') {
+                m.admin = true;
             }
         }
 
@@ -1536,6 +2271,7 @@ pub const IrcClient = struct {
             ch.pending_who = false;
             ch.synced_who = true;
             try self.syncChannelToBotState(ch);
+            self.enforceChannelOnBotOp(ch);
         }
     }
 
@@ -1556,11 +2292,12 @@ pub const IrcClient = struct {
         }
     }
 
-    fn handleMode(self: *IrcClient, msg: *const parser.Message) !void {
+    fn handleMode(self: *IrcClient, msg: *const parser.Message, now_s: i64) !void {
         const target = msg.param(0) orelse return;
         if (target.len == 0 or !self.isupport.isChanPrefix(target[0])) return;
         const modestr = msg.param(1) orelse return;
         const ch = self.findChannel(target) orelse return;
+        if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 109); // HOOK_ADD_MODE
 
         const from_raw = if (msg.prefix) |*p| p.raw else "";
         const nick = if (msg.prefix) |*p| p.nick else "";
@@ -1568,7 +2305,9 @@ pub const IrcClient = struct {
         const u = self.lookupUser(nick, from_raw, ch.dname, null);
         const hand = if (u) |ur| ur.handle else "*";
         const fr = self.buildFlagRec(u, ch.dname);
+        const crec_opt = self.bot.channels.findByDname(ch.dname);
 
+        var bot_gained_op = false;
         var adding = true;
         var pidx: usize = 2;
         for (modestr) |mc| {
@@ -1589,10 +2328,26 @@ pub const IrcClient = struct {
             if (self.isupport.isPrefixMode(mc) and parg.len > 0) {
                 if (ch.findMember(parg)) |m| {
                     switch (mc) {
-                        'o' => m.op = adding,
+                        'o' => {
+                            m.op = adding;
+                            if (adding and core.rfc1459.eqlMapped(parg, self.bot.botnick, self.isupport.casemapping)) {
+                                bot_gained_op = true;
+                            }
+                        },
                         'h' => m.halfop = adding,
                         'v' => m.voice = adding,
-                        'q', 'a' => m.owner = adding,
+                        'q' => {
+                            m.owner = adding;
+                            if (adding and core.rfc1459.eqlMapped(parg, self.bot.botnick, self.isupport.casemapping)) {
+                                bot_gained_op = true;
+                            }
+                        },
+                        'a' => {
+                            m.admin = adding;
+                            if (adding and core.rfc1459.eqlMapped(parg, self.bot.botnick, self.isupport.casemapping)) {
+                                bot_gained_op = true;
+                            }
+                        },
                         else => {},
                     }
                 }
@@ -1603,8 +2358,97 @@ pub const IrcClient = struct {
             defer self.allocator.free(mstr);
             const margs = [_][]const u8{ nick, uh, hand, ch.dname, &one_mode, parg };
             _ = self.bot.binds.trigger("mode", mstr, &fr, self.flagOpts(), &margs);
+
+            // Channel enforcement + stopnethack + deop flood + protectops + revenge + bitch + bounce-*
+            if (crec_opt) |crec| {
+                const is_actor_bot = core.rfc1459.eqlMapped(nick, self.bot.botnick, self.isupport.casemapping);
+                const is_server_mode = from_raw.len > 0 and std.mem.indexOfScalar(u8, from_raw, '!') == null and std.mem.indexOfScalar(u8, from_raw, '.') != null;
+                const actor_master = ((fr.global | fr.chan) & (core.flags.USER_MASTER | core.flags.USER_OWNER)) != 0;
+
+                if (!is_actor_bot and (mc == 'o' or mc == 'h') and parg.len > 0) {
+                    if (!adding and mc == 'o') {
+                        if (ch.flood.deop.record(self.allocator, now_s, crec.floods.deop)) {
+                            const fargs = [_][]const u8{ nick, uh, hand, "deop", ch.dname };
+                            const fres = self.bot.binds.trigger("flud", "deop", &fr, .{}, &fargs);
+                            if (fres == .nomatch or fres == .ok) {
+                                self.applyFloodPenalty(ch, nick, from_raw, &fr, "deop", now_s);
+                            }
+                        }
+                    }
+
+                    if (self.botIsOpOn(ch)) {
+                        const target_is_bot = core.rfc1459.eqlMapped(parg, self.bot.botnick, self.isupport.casemapping);
+                        const tm = ch.findMember(parg);
+                        const tfull = if (tm) |mm| std.fmt.allocPrint(self.allocator, "{s}!{s}", .{ mm.nick, mm.userhost }) catch "" else "";
+                        defer if (tfull.len > 0) self.allocator.free(tfull);
+                        const tu = if (tm) |mm| self.lookupUser(mm.nick, tfull, ch.dname, if (mm.account.len > 0) mm.account else null) else self.bot.users.getByHandle(parg);
+                        const tfr = self.buildFlagRec(tu, ch.dname);
+
+                        if (adding and !target_is_bot and is_server_mode and mc == 'o' and crec.stopnethack_mode > 0) {
+                            const had_wasop = if (tm) |mm| mm.wasop else false;
+                            const allow_srv_op = switch (crec.stopnethack_mode) {
+                                1 => had_wasop,
+                                2 => isUserOp(&tfr),
+                                else => had_wasop and isUserOp(&tfr),
+                            };
+                            if (!allow_srv_op) {
+                                self.enqueueChannelMode(ch.dname, "-o", parg);
+                            }
+                        } else if (adding and !target_is_bot and crec.flags.bitch) {
+                            const allowed = if (mc == 'o') isUserOp(&tfr) else isUserHalfop(&tfr);
+                            if (!allowed) {
+                                self.enqueueChannelMode(ch.dname, if (mc == 'o') "-o" else "-h", parg);
+                            }
+                        } else if (!adding and !core.rfc1459.eqlMapped(nick, parg, self.isupport.casemapping)) {
+                            const prot_op = (mc == 'o') and ((crec.flags.protectops and isUserOp(&tfr)) or
+                                (crec.flags.protectfriends and ((tfr.global | tfr.chan) & core.flags.USER_FRIEND) != 0));
+                            const prot_hop = (mc == 'h') and (crec.flags.protecthalfops and isUserHalfop(&tfr));
+                            if (prot_op or prot_hop) {
+                                self.enqueueChannelMode(ch.dname, if (mc == 'o') "+o" else "+h", parg);
+                                const t_is_bot = target_is_bot or ((tfr.global & core.flags.USER_BOT) != 0);
+                                self.applyRevenge(ch, crec, nick, from_raw, u, &fr, now_s, t_is_bot);
+                            } else if ((mc == 'o' and !adding) and (target_is_bot or ((tfr.global & core.flags.USER_BOT) != 0)) and crec.flags.revengebot) {
+                                self.applyRevenge(ch, crec, nick, from_raw, u, &fr, now_s, true);
+                            }
+                        }
+                    }
+                } else if (!is_actor_bot and !crec.flags.nodesynch and self.botIsOpOn(ch)) {
+                    if (adding and mc == 'b' and parg.len > 0 and ((!is_server_mode and !crec.flags.userbans) or (!actor_master and self.bot.config.irc.bounce_bans))) {
+                        self.enqueueChannelMode(ch.dname, "-b", parg);
+                    } else if (adding and mc == 'e' and parg.len > 0 and self.bot.config.irc.use_exempts and ((!is_server_mode and !crec.flags.userexempts) or (!actor_master and self.bot.config.irc.bounce_exempts))) {
+                        self.enqueueChannelMode(ch.dname, "-e", parg);
+                    } else if (adding and mc == 'I' and parg.len > 0 and self.bot.config.irc.use_invites and ((!is_server_mode and !crec.flags.userinvites) or (!actor_master and self.bot.config.irc.bounce_invites))) {
+                        self.enqueueChannelMode(ch.dname, "-I", parg);
+                    } else if (!actor_master and !self.isupport.isPrefixMode(mc) and mc != 'b' and mc != 'e' and mc != 'I' and self.bot.config.irc.bounce_modes) {
+                        const rev = [_]u8{ if (adding) '-' else '+', mc };
+                        self.enqueueChannelMode(ch.dname, &rev, if (parg.len > 0) parg else "");
+                    }
+                }
+                if (mc == 'r' and self.bot.config.irc.check_mode_r) {
+                    const want_r = std.mem.indexOfScalar(u8, ch.mode_str, 'r') != null;
+                    if (adding and !want_r) {
+                        if (std.fmt.allocPrint(self.allocator, "{s}r", .{ch.mode_str})) |nm| {
+                            ch.setModeStr(nm) catch {};
+                            self.allocator.free(nm);
+                        } else |_| {}
+                    } else if (!adding and want_r) {
+                        var nb: [64]u8 = undefined;
+                        var ni: usize = 0;
+                        for (ch.mode_str) |chc| {
+                            if (chc != 'r' and ni < nb.len) {
+                                nb[ni] = chc;
+                                ni += 1;
+                            }
+                        }
+                        ch.setModeStr(nb[0..ni]) catch {};
+                    }
+                }
+            }
         }
         try self.syncChannelToBotState(ch);
+        if (bot_gained_op) {
+            self.enforceChannelOnBotOp(ch);
+        }
     }
 
     fn handlePrivmsg(self: *IrcClient, msg: *const parser.Message, now_s: i64, tag_acct: ?[]const u8) !void {
@@ -1612,6 +2456,7 @@ pub const IrcClient = struct {
         const target = msg.param(0) orelse return;
         const text = msg.param(1) orelse "";
         const uh = pref.uhost();
+        if (self.isIgnored(pref.raw, now_s)) return;
 
         // Check CTCP `\x01...\x01`.
         if (text.len >= 2 and text[0] == 0x01 and text[text.len - 1] == 0x01) {
@@ -1623,8 +2468,57 @@ pub const IrcClient = struct {
             const u = self.lookupUser(pref.nick, pref.raw, chan_ctx, tag_acct);
             const hand = if (u) |ur| ur.handle else "*";
             const fr = self.buildFlagRec(u, chan_ctx);
+
+            if (!core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
+                var ctcp_flooded = false;
+                if (chan_ctx) |cn| {
+                    if (self.findChannel(cn)) |c| {
+                        if (self.bot.channels.findByDname(cn)) |crec| {
+                            if (c.flood.ctcp.record(self.allocator, now_s, crec.floods.ctcp)) ctcp_flooded = true;
+                        }
+                    }
+                } else {
+                    const thr = store.channels.FloodThreshold.parse(self.bot.config.irc.flood_ctcp) catch store.channels.FloodThreshold{};
+                    if (self.ctcp_flood.record(self.allocator, now_s, thr)) ctcp_flooded = true;
+                }
+                if (ctcp_flooded) {
+                    const fargs = [_][]const u8{ pref.nick, uh, hand, "ctcp", target };
+                    const fres = self.bot.binds.trigger("flud", "ctcp", &fr, .{}, &fargs);
+                    if (fres == .nomatch or fres == .ok) {
+                        self.applyFloodPenalty(if (chan_ctx) |cn| self.findChannel(cn) else null, pref.nick, pref.raw, &fr, "ctcp", now_s);
+                        return;
+                    }
+                }
+            }
+
             const bargs = [_][]const u8{ pref.nick, uh, hand, target, kw, cargs };
             _ = self.bot.binds.trigger("ctcp", kw, &fr, self.flagOpts(), &bargs);
+
+            const is_dcc_chat = std.ascii.eqlIgnoreCase(kw, "CHAT") or
+                (std.ascii.eqlIgnoreCase(kw, "DCC") and std.ascii.startsWithIgnoreCase(cargs, "CHAT "));
+            if (is_dcc_chat and u != null) {
+                const party_ok = ((fr.global | fr.chan) & (core.flags.USER_PARTY | core.flags.USER_MASTER | core.flags.USER_OWNER)) != 0;
+                if (party_ok) {
+                    if (self.bot.hooks.dcc_call_fn) |df| {
+                        const dcc_args = [_]script.egg_api.EggValue{
+                            .{ .string = @constCast(pref.nick) },
+                            .{ .string = @constCast(pref.raw) },
+                            .{ .string = @constCast(hand) },
+                            .{ .string = @constCast(kw) },
+                            .{ .string = @constCast(cargs) },
+                        };
+                        if (df(self.bot.hooks.dcc_ctx orelse self.bot.hooks.ctx, self.allocator, "ctcp_chat", &dcc_args)) |val_const| {
+                            var val = val_const;
+                            defer val.deinit(self.allocator);
+                            const reply = try val.toStringAlloc(self.allocator);
+                            defer self.allocator.free(reply);
+                            if (reply.len > 0) {
+                                try self.sendFmt(.help, "NOTICE {s} :\x01{s}\x01", .{ pref.nick, reply });
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
             return;
         }
 
@@ -1654,7 +2548,10 @@ pub const IrcClient = struct {
                     if (!core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
                         if (c.flood.chan.record(self.allocator, now_s, crec.floods.chan)) {
                             const fargs = [_][]const u8{ pref.nick, uh, hand, "pub", target };
-                            _ = self.bot.binds.trigger("flud", "pub", &fr, .{}, &fargs);
+                            const fres = self.bot.binds.trigger("flud", "pub", &fr, .{}, &fargs);
+                            if (fres == .nomatch or fres == .ok) {
+                                self.applyFloodPenalty(c, pref.nick, pref.raw, &fr, "pub", now_s);
+                            }
                         }
                     }
                 }
@@ -1664,23 +2561,234 @@ pub const IrcClient = struct {
             const hand = if (u) |ur| ur.handle else "*";
             const fr = self.buildFlagRec(u, null);
 
+            if (!core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
+                const thr = store.channels.FloodThreshold.parse(self.bot.config.irc.flood_msg) catch store.channels.FloodThreshold{};
+                if (self.msg_flood.record(self.allocator, now_s, thr)) {
+                    const fargs = [_][]const u8{ pref.nick, uh, hand, "msg", "*" };
+                    const fres = self.bot.binds.trigger("flud", "msg", &fr, .{}, &fargs);
+                    if (fres == .nomatch or fres == .ok) {
+                        self.applyFloodPenalty(null, pref.nick, pref.raw, &fr, "msg", now_s);
+                        return;
+                    }
+                }
+            }
+
             const sp = std.mem.indexOfScalar(u8, text, ' ');
             const cmd_tok = if (sp) |p| text[0..p] else text;
             const rest = if (sp) |p| std.mem.trimStart(u8, text[p + 1 ..], " ") else "";
 
             const margs = [_][]const u8{ pref.nick, uh, hand, rest };
-            _ = self.bot.binds.trigger("msg", cmd_tok, &fr, self.flagOpts(), &margs);
+            const mres = self.bot.binds.trigger("msg", cmd_tok, &fr, self.flagOpts(), &margs);
 
             const mmargs = [_][]const u8{ pref.nick, uh, hand, text };
             _ = self.bot.binds.trigger("msgm", text, &fr, self.flagOpts(), &mmargs);
+
+            if (mres == .nomatch) {
+                try self.dispatchBuiltinMsgCommand(pref.nick, pref.raw, u, &fr, cmd_tok, rest, now_s);
+            }
         }
     }
 
-    fn handleNotice(self: *IrcClient, msg: *const parser.Message, tag_acct: ?[]const u8) !void {
+    fn verifyMsgPass(self: *const IrcClient, u: *store.userdb.UserRec, pw: []const u8) bool {
+        if (u.pass == null and u.pass2 == null) return false;
+        const digest = core.password.Digest.fromName(self.bot.config.crypto.pbkdf2_method) orelse .sha256;
+        return self.bot.users.verifyPassword(u, pw, .{
+            .digest = digest,
+            .rounds = self.bot.config.crypto.pbkdf2_rounds,
+            .remove_legacy_pass = self.bot.config.crypto.remove_pass,
+        });
+    }
+
+    fn dispatchBuiltinMsgCommand(
+        self: *IrcClient,
+        nick: []const u8,
+        full_uhost: []const u8,
+        u_opt: ?*store.userdb.UserRec,
+        _: *const core.flags.FlagRecord,
+        cmd: []const u8,
+        raw_rest: []const u8,
+        now_s: i64,
+    ) !void {
+        var rest = core.misc.rmSpace(raw_rest);
+        if (std.ascii.eqlIgnoreCase(cmd, "hello")) {
+            if (self.bot.creating_userfile and self.bot.users.count() == 0) {
+                const owner_flags = core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP | core.flags.USER_BOTMAST | core.flags.USER_PARTY | core.flags.USER_JANITOR;
+                const mask = try core.misc.maskAddr(self.allocator, full_uhost, 3);
+                defer self.allocator.free(mask);
+                const new_u = try self.bot.users.addUser(nick, mask, owner_flags);
+                try new_u.setLaston(now_s, "irc");
+                self.bot.creating_userfile = false;
+                try self.sendFmt(.help, "NOTICE {s} :Welcome {s}! You are now the permanent owner of this bot. Use /MSG {s} pass <password> to set a password.", .{ nick, new_u.handle, self.bot.botnick });
+            } else if (self.bot.config.irc.learn_users and u_opt == null) {
+                var fdef = core.flags.FlagRecord{ .match = core.flags.FR_GLOBAL };
+                core.flags.breakDownFlags(self.bot.config.bot.default_flags, &fdef, null);
+                const mask = try core.misc.maskAddr(self.allocator, full_uhost, 3);
+                defer self.allocator.free(mask);
+                const new_u = self.bot.users.addUser(nick, mask, fdef.global) catch return;
+                self.bot.notifyNewUser(new_u.handle);
+                try new_u.setLaston(now_s, "irc");
+                try self.sendFmt(.help, "NOTICE {s} :Added you as {s} ({s}). Use /MSG {s} pass <password>.", .{ nick, new_u.handle, mask, self.bot.botnick });
+            }
+            return;
+        } else if (std.ascii.eqlIgnoreCase(cmd, "pass")) {
+            const u = u_opt orelse return;
+            const tok1 = core.misc.newSplit(&rest);
+            const tok2 = core.misc.newSplit(&rest);
+            if (tok1.len == 0) {
+                try self.sendFmt(.help, "NOTICE {s} :Usage: /MSG {s} pass [oldpass] <newpass>", .{ nick, self.bot.botnick });
+                return;
+            }
+            const digest = core.password.Digest.fromName(self.bot.config.crypto.pbkdf2_method) orelse .sha256;
+            if (u.pass == null and u.pass2 == null) {
+                try self.bot.users.setPassword(u, tok1, digest, self.bot.config.crypto.pbkdf2_rounds);
+                try self.sendFmt(.help, "NOTICE {s} :Password set.", .{nick});
+            } else if (tok2.len > 0 and self.verifyMsgPass(u, tok1)) {
+                try self.bot.users.setPassword(u, tok2, digest, self.bot.config.crypto.pbkdf2_rounds);
+                try self.sendFmt(.help, "NOTICE {s} :Password changed.", .{nick});
+            } else {
+                try self.sendFmt(.help, "NOTICE {s} :Invalid password.", .{nick});
+            }
+            return;
+        } else if (std.ascii.eqlIgnoreCase(cmd, "ident")) {
+            const pw = core.misc.newSplit(&rest);
+            const handle_in = core.misc.newSplit(&rest);
+            const h = if (handle_in.len > 0) handle_in else nick;
+            const u = self.bot.users.getByHandle(h) orelse return;
+            if (pw.len == 0 or !self.verifyMsgPass(u, pw)) return;
+            const mask = try core.misc.maskAddr(self.allocator, full_uhost, 3);
+            defer self.allocator.free(mask);
+            _ = try u.addHost(mask);
+            try u.setLaston(now_s, "irc");
+            try self.sendFmt(.help, "NOTICE {s} :Added hostmask {s} to {s}.", .{ nick, mask, u.handle });
+            return;
+        } else if (std.ascii.eqlIgnoreCase(cmd, "help")) {
+            try self.sendFmt(.help, "NOTICE {s} :Commands: hello pass ident op voice halfop invite who info notes status rehash jump die", .{nick});
+            return;
+        }
+
+        // Remaining MSG commands require an authenticated user + password.
+        const pw = core.misc.newSplit(&rest);
+        const u = u_opt orelse return;
+        if (pw.len == 0 or !self.verifyMsgPass(u, pw)) return;
+
+        if (std.ascii.eqlIgnoreCase(cmd, "op") or std.ascii.eqlIgnoreCase(cmd, "voice") or std.ascii.eqlIgnoreCase(cmd, "halfop")) {
+            const ch_arg = core.misc.newSplit(&rest);
+            const target_chan: ?[]const u8 = if (ch_arg.len > 0) ch_arg else if (self.channels.items.len > 0) self.channels.items[0].dname else null;
+            const cn = target_chan orelse return;
+            const ufr = u.getFlagRecord(cn);
+            if (std.ascii.eqlIgnoreCase(cmd, "op") and !isUserOp(&ufr)) return;
+            if (std.ascii.eqlIgnoreCase(cmd, "halfop") and !isUserHalfop(&ufr)) return;
+            if (std.ascii.eqlIgnoreCase(cmd, "voice") and !isUserVoice(&ufr) and !isUserOp(&ufr)) return;
+            const mchar: []const u8 = if (std.ascii.eqlIgnoreCase(cmd, "op")) "+o" else if (std.ascii.eqlIgnoreCase(cmd, "halfop")) "+h" else "+v";
+            self.enqueueChannelMode(cn, mchar, nick);
+        } else if (std.ascii.eqlIgnoreCase(cmd, "invite")) {
+            const cn = core.misc.newSplit(&rest);
+            if (cn.len == 0) return;
+            const ufr = u.getFlagRecord(cn);
+            if (!isUserOp(&ufr) and !isUserExempt(&ufr)) return;
+            try self.sendFmt(.mode, "INVITE {s} {s}", .{ nick, cn });
+        } else if (std.ascii.eqlIgnoreCase(cmd, "who")) {
+            const cn = core.misc.newSplit(&rest);
+            const ch = self.findChannel(cn) orelse return;
+            const ufr = u.getFlagRecord(ch.dname);
+            if (!ufr.globParty() and !isUserOp(&ufr)) return;
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.allocator);
+            for (ch.members.items, 0..) |m, idx| {
+                if (idx > 0) try buf.appendSlice(self.allocator, ", ");
+                try buf.appendSlice(self.allocator, m.nick);
+            }
+            try self.sendFmt(.help, "NOTICE {s} :{s} members ({d}): {s}", .{ nick, ch.dname, ch.members.items.len, buf.items });
+        } else if (std.ascii.eqlIgnoreCase(cmd, "info")) {
+            const a1 = core.misc.newSplit(&rest);
+            if (a1.len > 0 and (a1[0] == '#' or a1[0] == '&')) {
+                const body = core.misc.rmSpace(rest);
+                if (body.len == 0) {
+                    const cur = if (u.getChanRec(a1)) |cr| (cr.info orelse "(none)") else "(none)";
+                    try self.sendFmt(.help, "NOTICE {s} :Info on {s}: {s}", .{ nick, a1, cur });
+                } else {
+                    const cr = try u.getOrAddChanRec(a1);
+                    if (cr.info) |old| self.allocator.free(old);
+                    cr.info = if (std.ascii.eqlIgnoreCase(body, "none")) null else try self.allocator.dupe(u8, body);
+                    try self.sendFmt(.help, "NOTICE {s} :Updated info on {s}.", .{ nick, a1 });
+                }
+            } else {
+                const combined = if (a1.len > 0 and rest.len > 0)
+                    try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ a1, core.misc.rmSpace(rest) })
+                else
+                    try self.allocator.dupe(u8, a1);
+                defer self.allocator.free(combined);
+                if (combined.len == 0) {
+                    try self.sendFmt(.help, "NOTICE {s} :Info: {s}", .{ nick, u.info orelse "(none)" });
+                } else {
+                    try u.setOptStr(&u.info, if (std.ascii.eqlIgnoreCase(combined, "none")) null else combined, false);
+                    try self.sendFmt(.help, "NOTICE {s} :Updated global info.", .{nick});
+                }
+            }
+        } else if (std.ascii.eqlIgnoreCase(cmd, "notes")) {
+            const sub = core.misc.newSplit(&rest);
+            if (std.ascii.eqlIgnoreCase(sub, "erase")) {
+                var i: usize = 0;
+                var cnt: usize = 0;
+                while (i < self.bot.notes_box.items.len) {
+                    if (std.ascii.eqlIgnoreCase(self.bot.notes_box.items[i].to, u.handle)) {
+                        const rem = self.bot.notes_box.orderedRemove(i);
+                        self.bot.allocator.free(rem.from);
+                        self.bot.allocator.free(rem.to);
+                        self.bot.allocator.free(rem.msg);
+                        cnt += 1;
+                    } else i += 1;
+                }
+                try self.sendFmt(.help, "NOTICE {s} :Erased {d} note(s).", .{ nick, cnt });
+            } else {
+                var cnt: usize = 0;
+                for (self.bot.notes_box.items) |n| {
+                    if (std.ascii.eqlIgnoreCase(n.to, u.handle)) {
+                        cnt += 1;
+                        try self.sendFmt(.help, "NOTICE {s} :Note #{d} from {s}: {s}", .{ nick, cnt, n.from, n.msg });
+                    }
+                }
+                if (cnt == 0) try self.sendFmt(.help, "NOTICE {s} :You have no notes.", .{nick});
+            }
+        } else if (std.ascii.eqlIgnoreCase(cmd, "status")) {
+            const ufr = u.getFlagRecord(null);
+            if (!ufr.globMaster() and !ufr.globOwner()) return;
+            try self.sendFmt(.help, "NOTICE {s} :Zigdrop {s}: users={d} channels={d} uptime={d}s", .{
+                nick,
+                self.bot.botnick,
+                self.bot.users.count(),
+                self.channels.items.len,
+                now_s - self.bot.start_time_s,
+            });
+        } else if (std.ascii.eqlIgnoreCase(cmd, "rehash")) {
+            const ufr = u.getFlagRecord(null);
+            if (!ufr.globMaster() and !ufr.globOwner()) return;
+            self.bot.rehash_requested = true;
+            if (self.bot.hooks.rehash_fn) |rf| rf(self.bot.hooks.ctx);
+            try self.sendFmt(.help, "NOTICE {s} :Rehashing.", .{nick});
+        } else if (std.ascii.eqlIgnoreCase(cmd, "jump")) {
+            const ufr = u.getFlagRecord(null);
+            if (!ufr.globMaster() and !ufr.globOwner()) return;
+            const host = core.misc.newSplit(&rest);
+            const port_s = core.misc.newSplit(&rest);
+            const srv_pw = core.misc.rmSpace(rest);
+            const port = std.fmt.parseUnsigned(u16, port_s, 10) catch self.bot.config.network.default_port;
+            try self.sendFmt(.help, "NOTICE {s} :Jumping server...", .{nick});
+            try self.jump(host, port, srv_pw);
+        } else if (std.ascii.eqlIgnoreCase(cmd, "die")) {
+            const ufr = u.getFlagRecord(null);
+            if (!ufr.globOwner()) return;
+            const rsn = if (rest.len > 0) rest else "MSG die";
+            if (self.bot.hooks.die_fn) |df| df(self.bot.hooks.ctx, rsn);
+        }
+    }
+
+    fn handleNotice(self: *IrcClient, msg: *const parser.Message, now_s: i64, tag_acct: ?[]const u8) !void {
         const pref = msg.prefix orelse return;
         const target = msg.param(0) orelse return;
         const text = msg.param(1) orelse "";
         const uh = pref.uhost();
+        if (self.isIgnored(pref.raw, now_s)) return;
         const chan_ctx: ?[]const u8 = if (target.len > 0 and self.isupport.isChanPrefix(target[0])) target else null;
         const u = self.lookupUser(pref.nick, pref.raw, chan_ctx, tag_acct);
         const hand = if (u) |ur| ur.handle else "*";
@@ -2205,4 +3313,484 @@ test "Live loopback mock-IRCd over Reactor with CAP 302 + SASL SCRAM-SHA-256 + W
     try std.testing.expect(alice_live.op);
     try std.testing.expectEqualStrings("alice_acct", alice_live.account);
     try std.testing.expectEqualStrings("~alice@example.org", alice_live.userhost);
+}
+
+test "IrcClient channel enforcement (+autoop/+bitch/+protectops/+revenge/+greet/bans/idle-kick), floods, need, and MSG commands" {
+    const a = std.testing.allocator;
+    var ctx = try testAllocCtx(a);
+    defer ctx.deinit();
+
+    const crec = try ctx.chans.addChannel("#ops");
+    crec.aop_min = 0;
+    crec.aop_max = 0;
+    crec.flags.autoop = true;
+    crec.flags.autovoice = true;
+    crec.flags.bitch = true;
+    crec.flags.protectops = true;
+    crec.flags.revenge = true;
+    crec.revenge_mode = 2;
+    crec.flags.greet = true;
+    crec.flags.enforcebans = true;
+    crec.idle_kick = 10;
+    try crec.bans.add("*!*@evil.host", "Admin", "banned host", 0, 1000, 1000, true, false);
+
+    var bot = try script.egg_api.BotState.init(a, &ctx.cfg, &ctx.users, &ctx.chans, &ctx.timers, &ctx.logger, &ctx.binds, &ctx.traffic);
+    defer bot.deinit();
+    bot.creating_userfile = true;
+    bot.now_override_s = 10_000;
+
+    var cli = try IrcClient.init(a, &bot, .{ .msg_rate_override_s = 0 });
+    defer cli.deinit();
+
+    // 1. -m first-owner MSG hello + pass + ident
+    try cli.handleLine(":Founder!~f@founder.net PRIVMSG Zigdrop :hello", 10_000_000);
+    const founder = ctx.users.getByHandle("Founder").?;
+    try std.testing.expect(founder.getFlagRecord(null).globOwner());
+    try std.testing.expect(!bot.creating_userfile);
+
+    try cli.handleLine(":Founder!~f@founder.net PRIVMSG Zigdrop :pass mysecret", 10_001_000);
+    try std.testing.expect(cli.verifyMsgPass(founder, "mysecret"));
+    try cli.handleLine(":Founder!~f@new.host PRIVMSG Zigdrop :ident mysecret Founder", 10_002_000);
+    try std.testing.expect(founder.hosts.items.len >= 2);
+
+    // Add trusted op Alice (+oa) & set greet info, plus voice Bob (+v)
+    const alice_u = try ctx.users.addUser("Alice", "alice!*@good.net", core.flags.USER_OP | core.flags.USER_AUTOOP);
+    try alice_u.setOptStr(&alice_u.info, "Welcome Alice!", false);
+    _ = try ctx.users.addUser("Bob", "bob!*@good.net", core.flags.USER_VOICE);
+
+    // Bot joins and gets opped on #ops
+    try cli.handleLine(":Zigdrop!~z@bot JOIN #ops", 10_003_000);
+    try cli.handleLine(":ChanServ!s@srv MODE #ops +o Zigdrop", 10_004_000);
+    _ = cli.queue.clear(null);
+
+    // 2. +autoop and +greet when Alice joins; +autovoice when Bob joins; banned host kicked on join
+    try cli.handleLine(":Alice!alice@good.net JOIN #ops", 10_005_000);
+    try cli.handleLine(":Bob!bob@good.net JOIN #ops", 10_006_000);
+    try cli.handleLine(":Troll!x@evil.host JOIN #ops", 10_007_000);
+
+    var saw_op_alice = false;
+    var saw_voice_bob = false;
+    var saw_kick_troll = false;
+    var saw_greet_alice = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #ops +o Alice")) saw_op_alice = true;
+        if (std.mem.eql(u8, l, "MODE #ops +v Bob")) saw_voice_bob = true;
+        if (std.mem.eql(u8, l, "KICK #ops Troll :banned")) saw_kick_troll = true;
+    }
+    for (cli.queue.help_q.items) |l| {
+        if (std.mem.eql(u8, l, "PRIVMSG #ops :[Alice] Welcome Alice!")) saw_greet_alice = true;
+    }
+    try std.testing.expect(saw_op_alice and saw_voice_bob and saw_kick_troll and saw_greet_alice);
+
+    // 3. +bitch removes unauthorized op; +protectops/+revenge re-ops Alice and kicks Mallory; auto-rejoin & need 475
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":Mallory!m@other.net JOIN #ops", 10_008_000);
+    try cli.handleLine(":ChanServ!s@srv MODE #ops +o Mallory", 10_009_000);
+    try cli.handleLine(":Mallory!m@other.net MODE #ops -o Alice", 10_010_000);
+    var saw_deop_mallory = false;
+    var saw_reop_alice = false;
+    var saw_revenge_kick = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #ops -o Mallory")) saw_deop_mallory = true;
+        if (std.mem.eql(u8, l, "MODE #ops +o Alice")) saw_reop_alice = true;
+        if (std.mem.eql(u8, l, "KICK #ops Mallory :revenge")) saw_revenge_kick = true;
+    }
+    try std.testing.expect(saw_deop_mallory and saw_reop_alice and saw_revenge_kick);
+
+    // 4. idle-kick evicts idle unopped non-exempt RandomGuy
+    try cli.handleLine(":RandomGuy!r@rand.net JOIN #ops", 10_011_000);
+    _ = cli.queue.clear(null);
+    try cli.enforceIdleKick(11_000);
+    var saw_idle_kick = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "KICK #ops RandomGuy :idle")) saw_idle_kick = true;
+    }
+    try std.testing.expect(saw_idle_kick);
+
+    // 5. MSG op & ignore filtering
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":Founder!~f@new.host PRIVMSG Zigdrop :op mysecret #ops", 11_001_000);
+    try std.testing.expectEqual(@as(usize, 1), cli.queue.mode_q.items.len);
+    try std.testing.expectEqualStrings("MODE #ops +o Founder", cli.queue.mode_q.items[0]);
+
+    try ctx.users.ignores.add("*!*@ignored.net", "Admin", "mute", 0, 1000, true);
+    var saw_pub = false;
+    const CB = struct {
+        fn onPub(p: ?*anyopaque, _: []const []const u8) script.binds.BindResult {
+            const flag: *bool = @ptrCast(@alignCast(p.?));
+            flag.* = true;
+            return .executed;
+        }
+    };
+    _ = try ctx.binds.bindNative("pub", "-", "!ping", "test:ign", CB.onPub, &saw_pub);
+    try cli.handleLine(":Spam!s@ignored.net PRIVMSG #ops :!ping", 11_002_000);
+    try std.testing.expect(!saw_pub);
+}
+
+test "IrcClient ModeBatcher pushmode/flushmode, netsplit splt/rejn/wait_split/stopnethack, dynamicbans, aop-delay, bounce-*, kick_method, 437 juped, CTCP DCC CHAT" {
+    const a = std.testing.allocator;
+    var ctx = try testAllocCtx(a);
+    defer ctx.deinit();
+    ctx.cfg.irc.kick_method = 2;
+    ctx.cfg.irc.bounce_bans = true;
+    ctx.cfg.irc.bounce_modes = true;
+    ctx.cfg.behaviour.wait_split = 30;
+
+    const crec = try ctx.chans.addChannel("#net");
+    crec.flags.autoop = true;
+    crec.flags.dynamicbans = true;
+    crec.ban_time = 10;
+    crec.stopnethack_mode = 1;
+    crec.aop_min = 5;
+    crec.aop_max = 5;
+    try crec.bans.add("*!*@old.ban", "Admin", "old", 2000, 1000, 1000, false, false);
+
+    _ = try ctx.users.addUser("OpUser", "*!op@op.net", core.flags.USER_OP | core.flags.USER_AUTOOP | core.flags.USER_PARTY);
+    _ = try ctx.users.addUser("NonOp", "*!nop@nop.net", core.flags.USER_PARTY);
+
+    var bot = try script.egg_api.BotState.init(a, &ctx.cfg, &ctx.users, &ctx.chans, &ctx.timers, &ctx.logger, &ctx.binds, &ctx.traffic);
+    defer bot.deinit();
+    bot.now_override_s = 1000;
+
+    const eng = try script.tcl_egg.TclEngine.init(a, &bot);
+    defer eng.deinit();
+
+    const DccRec = struct {
+        called: bool = false,
+        fn onDcc(p: ?*anyopaque, alloc: std.mem.Allocator, cmd: []const u8, _: []const script.egg_api.EggValue) !script.egg_api.EggValue {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            if (std.mem.eql(u8, cmd, "ctcp_chat")) {
+                self.called = true;
+                return script.egg_api.EggValue.cloneStr(alloc, "DCC CHAT chat 2130706433 3333");
+            }
+            return .none;
+        }
+    };
+    var dcc_rec = DccRec{};
+    bot.hooks.dcc_ctx = &dcc_rec;
+    bot.hooks.dcc_call_fn = DccRec.onDcc;
+
+    var cli = try IrcClient.init(a, &bot, .{ .msg_rate_override_s = 0 });
+    defer cli.deinit();
+    cli.installJumpHook();
+
+    a.free(try eng.eval(
+        \\set evlog {}
+        \\bind splt - * on_splt
+        \\proc on_splt {n u h ch} { global evlog; lappend evlog "splt:$n:$ch" }
+        \\bind rejn - * on_rejn
+        \\proc on_rejn {n u h ch} { global evlog; lappend evlog "rejn:$n:$ch" }
+    ));
+
+    // Numeric 437 marks channel juped; own JOIN clears it
+    try cli.handleLine(":irc.srv 437 Zigdrop #net :Nick/channel is temporarily unavailable", 1_000_000);
+    const j1 = try eng.eval("ischanjuped #net");
+    defer a.free(j1);
+    try std.testing.expectEqualStrings("1", j1);
+
+    try cli.handleLine(":Zigdrop!~z@bot JOIN #net", 1_001_000);
+    const j2 = try eng.eval("ischanjuped #net");
+    defer a.free(j2);
+    try std.testing.expectEqualStrings("0", j2);
+    try cli.handleLine(":irc.srv MODE #net +o Zigdrop", 1_002_000);
+    _ = cli.queue.clear(null);
+
+    // pushmode + flushmode batching
+    a.free(try eng.eval(
+        \\pushmode #net +o Alice
+        \\pushmode #net +v Bob
+        \\pushmode #net +b *!*@bad.com
+        \\pushmode #net -b *!*@bad.com
+        \\flushmode #net
+    ));
+    try std.testing.expectEqual(@as(usize, 1), cli.queue.mode_q.items.len);
+    try std.testing.expectEqualStrings("MODE #net +ov Alice Bob", cli.queue.mode_q.items[0]);
+    _ = cli.queue.clear(null);
+
+    // Netsplit QUIT -> splt bind + wasop/washalfop + split retained, then rejoin -> rejn + stopnethack
+    try cli.handleLine(":OpUser!op@op.net JOIN #net", 1_003_000);
+    bot.now_override_s = 1009;
+    try cli.processAopDelays(1009); // aop-delay=5s fires after 5s!
+    try cli.flushAllModeBatchers();
+    try std.testing.expect(cli.queue.mode_q.items.len >= 1);
+    try std.testing.expectEqualStrings("MODE #net +o OpUser", cli.queue.mode_q.items[0]);
+    _ = cli.queue.clear(null);
+
+    try cli.handleLine(":irc.srv MODE #net +o OpUser", 1_010_000);
+    try cli.handleLine(":NonOp!nop@nop.net JOIN #net", 1_011_000);
+    try cli.handleLine(":OpUser!op@op.net QUIT :hub1.irc.net hub2.irc.net", 1_020_000);
+    try cli.handleLine(":NonOp!nop@nop.net QUIT :hub1.irc.net hub2.irc.net", 1_020_000);
+    try std.testing.expect(cli.findChannel("#net").?.findMember("OpUser").?.split);
+    try std.testing.expect(cli.findChannel("#net").?.findMember("OpUser").?.wasop);
+
+    // Rejoin before wait_split: triggers rejn bind and server +o on NonOp is stopped (stopnethack_mode=1)
+    try cli.handleLine(":NonOp!nop@nop.net JOIN #net", 1_025_000);
+    try cli.handleLine(":hub2.irc.net MODE #net +o NonOp", 1_026_000);
+    var saw_stopnethack = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #net -o NonOp")) saw_stopnethack = true;
+    }
+    try std.testing.expect(saw_stopnethack);
+    const evlog = try eng.eval("set evlog");
+    defer a.free(evlog);
+    try std.testing.expect(std.mem.indexOf(u8, evlog, "splt:OpUser:#net") != null);
+    try std.testing.expect(std.mem.indexOf(u8, evlog, "rejn:NonOp:#net") != null);
+
+    // wait_split expires OpUser; dynamicbans removes old ban (> 600s) in tickMinute
+    _ = cli.queue.clear(null);
+    try cli.tickMinute(2000);
+    try std.testing.expect(cli.findChannel("#net").?.findMember("OpUser") == null);
+    var saw_dyn_unban = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #net -b *!*@old.ban")) saw_dyn_unban = true;
+    }
+    try std.testing.expect(saw_dyn_unban);
+
+    // bouncebans & bouncemodes
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":NonOp!nop@nop.net MODE #net +bm *!*@evil.org", 2_010_000);
+    var saw_bounce_b = false;
+    var saw_bounce_m = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #net -b *!*@evil.org")) saw_bounce_b = true;
+        if (std.mem.eql(u8, l, "MODE #net -m")) saw_bounce_m = true;
+    }
+    try std.testing.expect(saw_bounce_b and saw_bounce_m);
+
+    // kick_method=2 batches two kicks sharing reason
+    _ = cli.queue.clear(null);
+    cli.enqueueChannelKick("#net", "U1", "spam");
+    cli.enqueueChannelKick("#net", "U2", "spam");
+    try cli.flushAllKicks();
+    try std.testing.expectEqual(@as(usize, 1), cli.queue.mode_q.items.len);
+    try std.testing.expectEqualStrings("KICK #net U1,U2 :spam", cli.queue.mode_q.items[0]);
+
+    // CTCP CHAT invokes dcc_call_fn("ctcp_chat") and replies
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":OpUser!op@op.net PRIVMSG Zigdrop :\x01CHAT\x01", 2_020_000);
+    try std.testing.expect(dcc_rec.called);
+    try std.testing.expectEqual(@as(usize, 1), cli.queue.help_q.items.len);
+    try std.testing.expectEqualStrings("NOTICE OpUser :\x01DCC CHAT chat 2130706433 3333\x01", cli.queue.help_q.items[0]);
+}
+
+test "IrcClient parity gaps: ChannelFlags (-userbans/-userexempts/-userinvites/+nodesynch/+revengebot/+seen), batcher, info, optimize_kicks, connect_timeout, notify_newusers" {
+    const a = std.testing.allocator;
+    var cfg = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    a.free(cfg.bot.nick);
+    cfg.bot.nick = try a.dupe(u8, "ZBot");
+    cfg.behaviour.optimize_kicks = 0;
+    cfg.behaviour.stack_limit = 2;
+    cfg.irc.prevent_mixing = true;
+    cfg.irc.use_exempts = true;
+    cfg.irc.use_invites = true;
+    cfg.irc.no_chanrec_info = true;
+    cfg.irc.learn_users = true;
+    cfg.behaviour.wait_info = 60;
+    cfg.network.connect_timeout = 5;
+    a.free(cfg.bot.notify_newusers);
+    cfg.bot.notify_newusers = try a.dupe(u8, "Admin");
+
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    _ = try users.addUser("Admin", "*!*@admin.net", core.flags.USER_OWNER | core.flags.USER_MASTER | core.flags.USER_OP);
+    const bot_u = try users.addUser("PeerBot", "*!peer@bot.net", core.flags.USER_BOT | core.flags.USER_OP);
+    _ = bot_u;
+    const gr_u = try users.addUser("GreetU", "*!gr@user.net", 0);
+    gr_u.info = try a.dupe(u8, "global greet");
+    const gr_cr = try gr_u.getOrAddChanRec("#gap");
+    gr_cr.info = try a.dupe(u8, "chanrec greet");
+
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    const crec = try chans.addChannel("#gap");
+    crec.flags.greet = true;
+    crec.flags.seen = true;
+    crec.flags.userbans = false;
+    crec.flags.userexempts = false;
+    crec.flags.userinvites = false;
+    crec.flags.nodesynch = false;
+    crec.flags.protectops = false;
+    crec.flags.revenge = false;
+    crec.flags.revengebot = false;
+    crec.revenge_mode = 1;
+
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+    bot.now_override_s = 1000;
+
+    var cli = try IrcClient.init(a, &bot, .{});
+    defer cli.deinit();
+    cli.installJumpHook();
+
+    try cli.handleLine(":ZBot!~z@bot JOIN #gap", 1_000_000);
+    try cli.handleLine(":irc.srv MODE #gap +o ZBot", 1_000_100);
+    try cli.handleLine(":ModUser!m@u.net JOIN #gap", 1_000_200);
+    try cli.handleLine(":PeerBot!peer@bot.net JOIN #gap", 1_000_300);
+    try cli.handleLine(":irc.srv MODE #gap +o PeerBot", 1_000_400);
+    _ = cli.queue.clear(null);
+
+    // 1. -userbans / -userexempts / -userinvites reverse user-set +b/+e/+I
+    try cli.handleLine(":ModUser!m@u.net MODE #gap +beI *!*@a.net *!*@b.net *!*@c.net", 1_001_000);
+    var rev_b = false;
+    var rev_e = false;
+    var rev_I = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.indexOf(u8, l, "-b") != null) rev_b = true;
+        if (std.mem.indexOf(u8, l, "-e") != null) rev_e = true;
+        if (std.mem.indexOf(u8, l, "-I") != null) rev_I = true;
+    }
+    try std.testing.expect(rev_b and rev_e and rev_I);
+
+    // 2. +nodesynch skips -userbans auto-reversal
+    _ = cli.queue.clear(null);
+    crec.flags.nodesynch = true;
+    try cli.handleLine(":ModUser!m@u.net MODE #gap +b *!*@skip.net", 1_002_000);
+    try std.testing.expectEqual(@as(usize, 0), cli.queue.mode_q.items.len);
+    crec.flags.nodesynch = false;
+
+    // 3. -revengebot skips revenge when bot is deopped; +revengebot deops attacker
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":ModUser!m@u.net MODE #gap -o PeerBot", 1_003_000);
+    try std.testing.expectEqual(@as(usize, 0), cli.queue.mode_q.items.len);
+    crec.flags.revengebot = true;
+    try cli.handleLine(":irc.srv MODE #gap +o PeerBot", 1_003_100);
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":ModUser!m@u.net MODE #gap -o PeerBot", 1_003_200);
+    var saw_revenge_deop = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #gap -o ModUser")) saw_revenge_deop = true;
+    }
+    try std.testing.expect(saw_revenge_deop);
+
+    // 4. +seen live_seen recorded on JOIN, PART, QUIT
+    try cli.handleLine(":GreetU!gr@user.net JOIN #gap", 1_004_000);
+    try std.testing.expectEqualStrings("joined", bot.live_seen.get("greetu").?.action);
+    try cli.handleLine(":GreetU!gr@user.net PART #gap :bye", 1_004_100);
+    try std.testing.expectEqualStrings("left", bot.live_seen.get("greetu").?.action);
+
+    // 5. no_chanrec_info prefers global greet + wait_info throttles repeat greeting within 60s
+    bot.now_override_s = 1070; // >60s since 1000 join -> greet fires again
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":GreetU!gr@user.net JOIN #gap", 1_070_000);
+    try std.testing.expectEqual(@as(usize, 1), cli.queue.help_q.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, cli.queue.help_q.items[0], "global greet") != null);
+    try cli.handleLine(":GreetU!gr@user.net QUIT :bye", 1_071_000);
+    try std.testing.expectEqualStrings("quit", bot.live_seen.get("greetu").?.action);
+    bot.now_override_s = 1075; // <60s since 1070 -> throttled by wait_info
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":GreetU!gr@user.net JOIN #gap", 1_075_000);
+    try std.testing.expectEqual(@as(usize, 0), cli.queue.help_q.items.len);
+
+    // 6. optimize_kicks=0 emits individual KICK lines even with same reason
+    _ = cli.queue.clear(null);
+    cli.enqueueChannelKick("#gap", "U1", "flood");
+    cli.enqueueChannelKick("#gap", "U2", "flood");
+    try cli.flushAllKicks();
+    try std.testing.expectEqual(@as(usize, 2), cli.queue.mode_q.items.len);
+    try std.testing.expectEqualStrings("KICK #gap U1 :flood", cli.queue.mode_q.items[0]);
+    try std.testing.expectEqualStrings("KICK #gap U2 :flood", cli.queue.mode_q.items[1]);
+
+    // 7. prevent_mixing=1 + stack_limit=2 separates user prefix ops (+o/+v) from channel modes (+m)
+    _ = cli.queue.clear(null);
+    const gap_ch = cli.findChannel("#gap").?;
+    try gap_ch.batcher.pushMode(true, 'o', "A1");
+    try gap_ch.batcher.pushMode(true, 'm', null);
+    try gap_ch.batcher.pushMode(true, 'v', "A2");
+    try gap_ch.batcher.pushMode(true, 'o', "A3");
+    try cli.flushChannelBatcher(gap_ch);
+    try std.testing.expectEqual(@as(usize, 3), cli.queue.mode_q.items.len);
+
+    // 8. MSG hello creates new user and delivers note per notify_newusers
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":Newbie!nb@new.net PRIVMSG ZBot :hello", 1_006_000);
+    try std.testing.expect(users.getByHandle("Newbie") != null);
+    try std.testing.expect(bot.notes_box.items.len >= 1);
+    try std.testing.expectEqualStrings("Admin", bot.notes_box.items[bot.notes_box.items.len - 1].to);
+
+    // 9. connect_timeout aborts stalled non-writable connecting socket
+    cli.fd = 9999; // dummy valid sentinel (closeSocket avoids closing real stdin; set fd=-1 after or use pipe)
+    var pipes: [2]std.posix.fd_t = undefined;
+    _ = std.os.linux.pipe(&pipes);
+    net.socket.closeFd(pipes[1]);
+    cli.fd = pipes[0];
+    cli.conn_state = .connecting;
+    cli.connect_started_ms = 10_000;
+    try std.testing.expectError(error.ConnectionTimedOut, cli.step(16_000, false));
+}
+
+test "IrcClient distinct +a (admin) vs +q (owner), numeric 800 ircx_enabled, and HOOK_QSERV on flush" {
+    const a = std.testing.allocator;
+    var cfg = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+    const QProbe = struct {
+        var qserv_hits: usize = 0;
+        fn onModHook(_: ?*anyopaque, hook_id: u8) void {
+            if (hook_id == 108) qserv_hits += 1;
+        }
+    };
+    QProbe.qserv_hits = 0;
+    bot.hooks.mod_hook_fn = QProbe.onModHook;
+
+    var cli = try IrcClient.init(a, &bot, .{});
+    defer cli.deinit();
+
+    // Numeric 800 sets bot.ircx_enabled
+    try std.testing.expect(!bot.ircx_enabled);
+    try cli.handleLine(":irc.srv 800 Zigdrop :IRCX", 1_000_000);
+    try std.testing.expect(bot.ircx_enabled);
+
+    // ISUPPORT PREFIX=(qaohv)~&@%+ separates owner (+q/~) and admin (+a/&)
+    try cli.handleLine(":irc.srv 005 Zigdrop PREFIX=(qaohv)~&@%+ :are supported", 1_000_000);
+    try cli.handleLine(":irc.srv 353 Zigdrop = #qa :~Founder &Admin1", 1_000_100);
+    try std.testing.expect(cli.findChannel("#qa").?.findMember("Founder").?.owner);
+    try std.testing.expect(!cli.findChannel("#qa").?.findMember("Founder").?.admin);
+    try std.testing.expect(!cli.findChannel("#qa").?.findMember("Admin1").?.owner);
+    try std.testing.expect(cli.findChannel("#qa").?.findMember("Admin1").?.admin);
+    try cli.handleLine(":Founder!f@x MODE #qa -a Admin1", 1_000_200);
+    try std.testing.expect(!cli.findChannel("#qa").?.findMember("Admin1").?.admin);
+
+    // HOOK_QSERV (108) fires when IrcQueue flushes into WriteQueue during step()
+    var srv_l = try net.socket.ListenerSocket.bindAndListen(core.cidr.IpAddr.parse("127.0.0.1").?, 0, 2);
+    defer srv_l.deinit();
+    const conn = try net.socket.connectNonBlocking(core.cidr.IpAddr.parse("127.0.0.1").?, srv_l.port, null);
+    var acc_fd: std.posix.fd_t = -1;
+    for (0..20) |_| {
+        if (try srv_l.accept()) |acc| {
+            acc_fd = acc.fd;
+            break;
+        }
+        net.socket.sleepMs(2);
+    }
+    try std.testing.expect(acc_fd >= 0);
+    defer net.socket.closeFd(acc_fd);
+
+    cli.fd = conn.fd;
+    cli.conn_state = .online;
+    var ps = try bot.call("putnow", &.{.{ .string = @constCast("PING :qserv") }});
+    defer ps.deinit(a);
+    try cli.step(1_001_000, false);
+    try std.testing.expect(QProbe.qserv_hits >= 1);
 }

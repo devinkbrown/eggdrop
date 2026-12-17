@@ -151,6 +151,8 @@ pub const TlsContext = struct {
     verify_mode: VerifyMode = .none,
     max_depth: u8 = 9,
     alpn_protocols: []const []const u8 = &.{},
+    ciphers: []u8 = &.{},
+    dhparam: []u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator) TlsContext {
         return .{ .allocator = allocator };
@@ -159,6 +161,46 @@ pub const TlsContext = struct {
     pub fn deinit(self: *TlsContext) void {
         self.clearCertsAndKey();
         self.clearTrustAnchors();
+        if (self.ciphers.len > 0) {
+            self.allocator.free(self.ciphers);
+            self.ciphers = &.{};
+        }
+        if (self.dhparam.len > 0) {
+            self.allocator.free(self.dhparam);
+            self.dhparam = &.{};
+        }
+    }
+
+    pub fn setCiphers(self: *TlsContext, spec: []const u8) !void {
+        const dup = if (spec.len > 0) try self.allocator.dupe(u8, spec) else @constCast(&[_]u8{});
+        if (self.ciphers.len > 0) self.allocator.free(self.ciphers);
+        self.ciphers = dup;
+    }
+
+    pub fn setDhparam(self: *TlsContext, path: []const u8) !void {
+        const dup = if (path.len > 0) try self.allocator.dupe(u8, path) else @constCast(&[_]u8{});
+        if (self.dhparam.len > 0) self.allocator.free(self.dhparam);
+        self.dhparam = dup;
+    }
+
+    pub fn validateCipherSpec(spec: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, spec, ":, \t");
+        while (it.next()) |tok| {
+            if (tok.len == 0 or tok[0] == '!') continue;
+            if (std.ascii.eqlIgnoreCase(tok, "NULL") or
+                std.ascii.eqlIgnoreCase(tok, "aNULL") or
+                std.ascii.eqlIgnoreCase(tok, "eNULL") or
+                std.ascii.eqlIgnoreCase(tok, "EXP") or
+                std.ascii.eqlIgnoreCase(tok, "EXPORT") or
+                std.ascii.eqlIgnoreCase(tok, "DES") or
+                std.ascii.eqlIgnoreCase(tok, "3DES") or
+                std.ascii.eqlIgnoreCase(tok, "RC4") or
+                std.ascii.eqlIgnoreCase(tok, "MD5"))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     pub fn clearCertsAndKey(self: *TlsContext) void {
@@ -238,6 +280,44 @@ pub const TlsContext = struct {
         const ca_pem = try readPathAlloc(self.allocator, ca_path, 16 * 1024 * 1024);
         defer self.allocator.free(ca_pem);
         try self.loadCaBundleFromMemory(ca_pem);
+    }
+
+    pub fn loadCaPath(self: *TlsContext, ca_dir_path: []const u8) !void {
+        if (ca_dir_path.len == 0) return;
+        const dir_fd = std.posix.openat(std.posix.AT.FDCWD, ca_dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0) catch return;
+        defer _ = std.posix.system.close(dir_fd);
+
+        var anchors: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (anchors.items) |a| self.allocator.free(a);
+            anchors.deinit(self.allocator);
+        }
+        for (self.trust_anchors) |existing| {
+            try anchors.append(self.allocator, try self.allocator.dupe(u8, existing));
+        }
+        var dent_buf: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
+        while (true) {
+            const nread = std.os.linux.getdents64(dir_fd, &dent_buf, dent_buf.len);
+            if (std.os.linux.errno(nread) != .SUCCESS or nread == 0) break;
+            var pos: usize = 0;
+            while (pos < nread) {
+                const d: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&dent_buf[pos]));
+                const name_ptr: [*:0]const u8 = @ptrCast(&d.name);
+                const name = std.mem.span(name_ptr);
+                pos += d.reclen;
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                if (!std.mem.endsWith(u8, name, ".pem") and !std.mem.endsWith(u8, name, ".crt")) continue;
+                const full = try std.fs.path.join(self.allocator, &.{ ca_dir_path, name });
+                defer self.allocator.free(full);
+                const pem_data = readPathAlloc(self.allocator, full, 4 * 1024 * 1024) catch continue;
+                defer self.allocator.free(pem_data);
+                const decoded = decodePemChain(self.allocator, pem_data, "CERTIFICATE") catch continue;
+                defer self.allocator.free(decoded);
+                for (decoded) |dc| try anchors.append(self.allocator, dc);
+            }
+        }
+        self.clearTrustAnchors();
+        self.trust_anchors = try anchors.toOwnedSlice(self.allocator);
     }
 
     pub fn isOwnCertExpired(self: *const TlsContext, now_unix: i64) !bool {
@@ -932,4 +1012,12 @@ test "Live loopback TLS 1.2 handshake and untrusted cert rejection" {
         const res = driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
         try std.testing.expect(std.meta.isError(res));
     }
+}
+
+test "TlsContext.validateCipherSpec accepts AEAD suites and rejects weak legacy ciphers" {
+    try std.testing.expect(TlsContext.validateCipherSpec("TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:!aNULL:!eNULL"));
+    try std.testing.expect(TlsContext.validateCipherSpec("HIGH:!RC4:!3DES:!MD5"));
+    try std.testing.expect(!TlsContext.validateCipherSpec("RC4-MD5:RC4"));
+    try std.testing.expect(!TlsContext.validateCipherSpec("DEFAULT:NULL"));
+    try std.testing.expect(!TlsContext.validateCipherSpec("ECDHE-RSA-AES128-GCM-SHA256,aNULL"));
 }

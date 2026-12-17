@@ -5,7 +5,7 @@ Zigdrop is a clean-slate Zig rewrite of the Eggdrop IRC bot with 1:1 behavioral 
 ## Highlights
 
 - **Zero-C Core & Pure-Zig TLS**: Native `epoll`/`kqueue`/Windows reactor and **ArmorTLS** (TLS 1.3 / 1.2, X25519MLKEM768 & X-Wing post-quantum key exchange, ECH/HPKE, OCSP/SCT/CRL, self-signed certs).
-- **Pure-Zig Tcl 8.6 + Optional CPython 3.14**: Runs legacy `.tcl` scripts natively without `libtcl`, with optional embedded CPython 3.14 (`-Denable-python=true`) providing all 247 commands and `eggdrop.tcl` cross-bridge.
+- **Pure-Zig Tcl 9.1 (with Tcl 8.x Compat Layer) + Optional CPython 3.14**: Implements modern Tcl 9.1 (`const`, `lseq`, `lpop`, `lremove`, `ledit`, `lmap`, `lfilter`, `unicode`, `readFile`/`writeFile`, `try`/`throw`, `apply`, `tailcall`, strict I/O profiles) alongside an automatic scoped Tcl 8.x compatibility layer for legacy `.tcl` scripts without `libtcl`, plus optional embedded CPython 3.14 (`-Denable-python=true`) with all 247 commands and `eggdrop.tcl` cross-bridge.
 - **23 Built-in Pure-Zig Modules + C-ABI SDK**: All shipping Eggdrop modules live in pure Zig, plus a standalone header SDK (`zig/compat/include/`) and drop-in compiler (`zig build modules`) for custom/third-party C `.so` modules.
 - **Unified Configuration**: Reads modern TOML (`eggdrop.toml`, `eggdrop-basic.toml`) and legacy `.conf` directly, validates with `--check-config`, converts `.conf` -> `.toml` via `--convert-conf`, and serves a browser setup wizard with `-w`.
 - **Crash-Safe & Legacy Storage**: Pluggable WAL KV backend (`wal_kv`, replacing LMDB) alongside full `#4v:` flat-file userfile/chanfile compatibility (`flat_file`).

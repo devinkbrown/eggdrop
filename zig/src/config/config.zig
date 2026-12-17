@@ -219,6 +219,11 @@ pub const CryptoConfig = struct {
     remove_pass: bool = true,
 };
 
+pub const TclConfig = struct {
+    compat_mode: []u8,
+    legacy_scripts: std.ArrayList([]u8) = .empty,
+};
+
 pub const EggConfig = struct {
     allocator: std.mem.Allocator,
     modules: std.ArrayList([]u8) = .empty,
@@ -235,6 +240,7 @@ pub const EggConfig = struct {
     irc: IrcConfig,
     webui: WebuiConfig,
     crypto: CryptoConfig,
+    tcl: TclConfig,
     scripts: std.ArrayList([]u8) = .empty,
     help_files: std.ArrayList([]u8) = .empty,
     tcl_commands: std.ArrayList([]u8) = .empty,
@@ -312,11 +318,14 @@ pub const EggConfig = struct {
                 .pbkdf2_method = try allocator.dupe(u8, "SHA256"),
                 .blowfish_use_mode = try allocator.dupe(u8, "cbc"),
             },
+            .tcl = .{
+                .compat_mode = try allocator.dupe(u8, "auto"),
+            },
         };
     }
 
     pub fn deinit(self: *EggConfig) void {
-        inline for (.{ &self.modules, &self.channels_list, &self.logging.entries, &self.scripts, &self.help_files, &self.tcl_commands }) |list| {
+        inline for (.{ &self.modules, &self.channels_list, &self.logging.entries, &self.scripts, &self.help_files, &self.tcl_commands, &self.tcl.legacy_scripts }) |list| {
             for (list.items) |it| self.allocator.free(it);
             list.deinit(self.allocator);
         }
@@ -347,7 +356,7 @@ pub const EggConfig = struct {
             self.ssl.ciphers,          self.ssl.dhparam,          self.security.stealth_prompt, self.security.telnet_flood,
             self.behaviour.console_flags, self.irc.net_type,      self.irc.opchars,         self.irc.flood_msg,
             self.irc.flood_ctcp,       self.webui.listen,         self.webui.user,          self.webui.password,
-            self.crypto.pbkdf2_method, self.crypto.blowfish_use_mode,
+            self.crypto.pbkdf2_method, self.crypto.blowfish_use_mode, self.tcl.compat_mode,
         }) |ptr| {
             self.allocator.free(ptr);
         }
@@ -378,6 +387,21 @@ pub const EggConfig = struct {
         if (misc.rmSpace(self.paths.userfile).len == 0) return error.MissingUserfile;
         if (self.ssl.privatekey.len > 0 and self.ssl.certificate.len == 0) return error.MissingSslCertificate;
         if (self.ssl.certificate.len > 0 and self.ssl.privatekey.len == 0) return error.MissingSslPrivateKey;
+        const cm = misc.rmSpace(self.tcl.compat_mode);
+        if (cm.len > 0) {
+            const valid_cm = std.ascii.eqlIgnoreCase(cm, "auto") or
+                std.ascii.eqlIgnoreCase(cm, "tcl9") or
+                std.ascii.eqlIgnoreCase(cm, "tcl9_strict") or
+                std.ascii.eqlIgnoreCase(cm, "strict") or
+                std.ascii.eqlIgnoreCase(cm, "tcl8") or
+                std.ascii.eqlIgnoreCase(cm, "legacy") or
+                std.mem.eql(u8, cm, "8") or
+                std.mem.eql(u8, cm, "8.6") or
+                std.mem.eql(u8, cm, "9") or
+                std.mem.eql(u8, cm, "9.0") or
+                std.mem.eql(u8, cm, "9.1");
+            if (!valid_cm) return error.InvalidTclCompatMode;
+        }
     }
 };
 
@@ -871,6 +895,13 @@ pub fn loadToml(allocator: std.mem.Allocator, text: []const u8) !EggConfig {
     readOptBool(&doc, "crypto.remove_pass", &cfg.crypto.remove_pass);
 
     // [scripts], [help], [tcl]
+    try readOptStr(&cfg, &doc, "tcl.compat_mode", &cfg.tcl.compat_mode);
+    try readOptStr(&cfg, &doc, "tcl.compat", &cfg.tcl.compat_mode);
+    if (doc.getArray("tcl.legacy_scripts")) |arr| {
+        for (arr) |*item| {
+            if (item.* == .string) try cfg.tcl.legacy_scripts.append(allocator, try allocator.dupe(u8, item.string));
+        }
+    }
     if (doc.getArray("scripts.load")) |arr| {
         for (arr) |*item| {
             if (item.* == .string) try cfg.scripts.append(allocator, try allocator.dupe(u8, item.string));
@@ -1070,11 +1101,20 @@ test "loadToml supports octal userfile_perm, structured [[chanset]], [irc]/[serv
         \\ircx_create = true
         \\ircx_create_modes = "+mds"
         \\[tcl]
+        \\compat_mode = "tcl9_strict"
+        \\legacy_scripts = ["scripts/legacy8.tcl"]
         \\commands = ["listen +8443 webui"]
         \\code = "set compat_code_ok 1"
     ;
     var cfg = try loadToml(a, raw);
     defer cfg.deinit();
+    try std.testing.expectEqualStrings("tcl9_strict", cfg.tcl.compat_mode);
+    try std.testing.expectEqual(@as(usize, 1), cfg.tcl.legacy_scripts.items.len);
+    try std.testing.expectEqualStrings("scripts/legacy8.tcl", cfg.tcl.legacy_scripts.items[0]);
+    try cfg.setStr(&cfg.ssl.privatekey, "bot.key");
+    try cfg.validate();
+    try cfg.setStr(&cfg.tcl.compat_mode, "invalid_tcl_mode");
+    try std.testing.expectError(error.InvalidTclCompatMode, cfg.validate());
     try std.testing.expectEqual(@as(u16, 0o640), cfg.paths.userfile_perm);
     try std.testing.expectEqual(backend.BackendKind.wal_kv, cfg.paths.store_backend);
     try std.testing.expectEqualStrings("compat.wal", cfg.paths.wal_path);

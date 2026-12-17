@@ -9,6 +9,7 @@ const std = @import("std");
 const cidr = @import("../core/cidr.zig");
 const socket = @import("socket.zig");
 const reactor_mod = @import("reactor.zig");
+const tls_stream = @import("tls_stream.zig");
 const platform = @import("../substrate/platform.zig");
 
 pub const RecordType = enum(u16) {
@@ -489,6 +490,293 @@ pub const AsyncResolver = struct {
     }
 };
 
+fn readSystemFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
+    defer _ = std.posix.system.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &buf) catch return null;
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) return null;
+        out.appendSlice(allocator, buf[0..n]) catch return null;
+    }
+    return out.toOwnedSlice(allocator) catch null;
+}
+
+fn loadSystemNameserversAlloc(allocator: std.mem.Allocator) ![]cidr.IpAddr {
+    if (readSystemFileAlloc(allocator, "/etc/resolv.conf", 65536)) |rc| {
+        defer allocator.free(rc);
+        const parsed = try parseResolvConfNameservers(allocator, rc);
+        if (parsed.len > 0) return parsed;
+        allocator.free(parsed);
+    }
+    var list: std.ArrayList(cidr.IpAddr) = .empty;
+    errdefer list.deinit(allocator);
+    if (cidr.IpAddr.parse("1.1.1.1")) |ip1| try list.append(allocator, ip1);
+    if (cidr.IpAddr.parse("8.8.8.8")) |ip2| try list.append(allocator, ip2);
+    return list.toOwnedSlice(allocator);
+}
+
+fn queryNameserverSync(
+    allocator: std.mem.Allocator,
+    ns: cidr.IpAddr,
+    ns_port: u16,
+    qname: []const u8,
+    qtype: RecordType,
+    timeout_ms: i64,
+) ?ParsedResponse {
+    const bind_ip: cidr.IpAddr = switch (ns) {
+        .v4 => .{ .v4 = .{ 0, 0, 0, 0 } },
+        .v6 => .{ .v6 = @splat(0) },
+    };
+    const sock = socket.createUdpNonBlocking(bind_ip, 0) catch return null;
+    defer socket.closeFd(sock.fd);
+
+    const txid: u16 = @truncate(@as(u64, @bitCast(platform.monotonicMicros())) ^ 0xA55A);
+    var pkt: [512]u8 = undefined;
+    const wire = encodeQuery(&pkt, txid, qname, qtype) catch return null;
+    _ = socket.sendToNonBlocking(sock.fd, ns, ns_port, wire) catch return null;
+
+    const deadline = platform.monotonicMillis() + timeout_ms;
+    var rbuf: [2048]u8 = undefined;
+    while (platform.monotonicMillis() < deadline) {
+        if (socket.recvFromNonBlocking(sock.fd, &rbuf) catch null) |rp| {
+            var parsed = decodeResponse(allocator, rbuf[0..rp.len]) catch continue;
+            if (parsed.txid == txid) return parsed;
+            parsed.deinit(allocator);
+        }
+        socket.sleepMs(10);
+    }
+    return null;
+}
+
+pub fn encodeDotFrameAlloc(allocator: std.mem.Allocator, txid: u16, name: []const u8, qtype: RecordType) ![]u8 {
+    var pkt: [512]u8 = undefined;
+    const wire = try encodeQuery(&pkt, txid, name, qtype);
+    const out = try allocator.alloc(u8, 2 + wire.len);
+    std.mem.writeInt(u16, out[0..2], @intCast(wire.len), .big);
+    @memcpy(out[2..], wire);
+    return out;
+}
+
+/// RFC 7858 DNS-over-TLS synchronous query over ArmorTLS (2-byte length prefix + RFC 1035 payload).
+pub fn queryDotSync(
+    allocator: std.mem.Allocator,
+    dot_ip: cidr.IpAddr,
+    dot_port: u16,
+    servername: []const u8,
+    qname: []const u8,
+    qtype: RecordType,
+    tls_ctx_opt: ?*const tls_stream.TlsContext,
+    timeout_ms: i64,
+) ?ParsedResponse {
+    var owned_ctx: ?tls_stream.TlsContext = null;
+    defer if (owned_ctx) |*c| c.deinit();
+    const tctx: *const tls_stream.TlsContext = tls_ctx_opt orelse blk: {
+        owned_ctx = tls_stream.TlsContext.init(allocator);
+        break :blk &owned_ctx.?;
+    };
+
+    const conn = socket.connectNonBlocking(dot_ip, dot_port, null) catch return null;
+    defer socket.closeFd(conn.fd);
+
+    const deadline = platform.monotonicMillis() + @max(timeout_ms, 500);
+    if (!conn.connected) {
+        while (platform.monotonicMillis() < deadline) {
+            if (socket.checkConnectComplete(conn.fd)) |_| {
+                break;
+            } else |_| {
+                socket.sleepMs(5);
+            }
+        }
+    }
+
+    const sni = if (servername.len > 0) servername else qname;
+    var stream = tls_stream.TlsStream.initClient(allocator, tctx, .{
+        .server_name = sni,
+        .verify_mode = if (tctx.trust_anchors.len > 0) .verify_peer else .none,
+    }) catch return null;
+    defer stream.deinit();
+
+    while (platform.monotonicMillis() < deadline) {
+        const hs = stream.stepHandshake(conn.fd) catch return null;
+        if (hs == .established) break;
+        socket.sleepMs(2);
+    }
+    if (!stream.handshakeDone()) return null;
+
+    const txid: u16 = @truncate(@as(u64, @bitCast(platform.monotonicMicros())) ^ 0x5A3C);
+    const frame = encodeDotFrameAlloc(allocator, txid, qname, qtype) catch return null;
+    defer allocator.free(frame);
+
+    _ = stream.writePlaintext(conn.fd, frame) catch return null;
+    _ = stream.flush(conn.fd) catch return null;
+
+    var rx: std.ArrayList(u8) = .empty;
+    defer rx.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    while (platform.monotonicMillis() < deadline) {
+        _ = stream.flush(conn.fd) catch {};
+        const rr = stream.readPlaintext(conn.fd, &tmp) catch return null;
+        switch (rr) {
+            .data => |n| {
+                rx.appendSlice(allocator, tmp[0..n]) catch return null;
+                if (rx.items.len >= 2) {
+                    const msg_len = std.mem.readInt(u16, rx.items[0..2], .big);
+                    if (rx.items.len >= 2 + msg_len) {
+                        var parsed = decodeResponse(allocator, rx.items[2 .. 2 + msg_len]) catch return null;
+                        if (parsed.txid == txid) return parsed;
+                        parsed.deinit(allocator);
+                        return null;
+                    }
+                }
+            },
+            .would_block => socket.sleepMs(5),
+            .eof => break,
+        }
+    }
+    return null;
+}
+
+pub fn resolveDotSync(
+    allocator: std.mem.Allocator,
+    dot_server: []const u8,
+    dot_port: u16,
+    servername: []const u8,
+    host: []const u8,
+    prefer_ipv6: bool,
+    tls_ctx_opt: ?*const tls_stream.TlsContext,
+    timeout_ms: i64,
+) !cidr.IpAddr {
+    if (host.len == 0) return error.HostNotResolved;
+    if (cidr.IpAddr.parse(host)) |lit| return lit;
+    const dot_ip = cidr.IpAddr.parse(dot_server) orelse
+        (resolveHostSyncWithTimeout(allocator, dot_server, prefer_ipv6, null, 53, timeout_ms) catch return error.HostNotResolved);
+    const port: u16 = if (dot_port > 0) dot_port else 853;
+    const order: [2]RecordType = if (prefer_ipv6) .{ .aaaa, .a } else .{ .a, .aaaa };
+    for (order) |qt| {
+        if (queryDotSync(allocator, dot_ip, port, servername, host, qt, tls_ctx_opt, timeout_ms)) |parsed_c| {
+            var parsed = parsed_c;
+            defer parsed.deinit(allocator);
+            for (parsed.records) |rec| {
+                switch (rec) {
+                    .addr => |a| return a.ip,
+                    .ptr => {},
+                }
+            }
+        }
+    }
+    return error.HostNotResolved;
+}
+
+pub fn resolveHostSyncWithTimeout(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    prefer_ipv6: bool,
+    ns_override: ?cidr.IpAddr,
+    ns_port: u16,
+    timeout_ms: i64,
+) !cidr.IpAddr {
+    if (host.len == 0) return error.HostNotResolved;
+    if (cidr.IpAddr.parse(host)) |lit| return lit;
+
+    if (readSystemFileAlloc(allocator, "/etc/hosts", 256 * 1024)) |hosts_raw| {
+        defer allocator.free(hosts_raw);
+        if (lookupHostsBuffer(hosts_raw, host)) |ip| return ip;
+    }
+
+    var single_ns: [1]cidr.IpAddr = undefined;
+    var owned_ns: ?[]cidr.IpAddr = null;
+    defer if (owned_ns) |s| allocator.free(s);
+
+    const nameservers: []const cidr.IpAddr = if (ns_override) |n| blk: {
+        single_ns[0] = n;
+        break :blk &single_ns;
+    } else blk: {
+        owned_ns = try loadSystemNameserversAlloc(allocator);
+        break :blk owned_ns.?;
+    };
+
+    const order: [2]RecordType = if (prefer_ipv6) .{ .aaaa, .a } else .{ .a, .aaaa };
+    for (nameservers) |ns| {
+        for (order) |qt| {
+            if (queryNameserverSync(allocator, ns, ns_port, host, qt, @max(timeout_ms, 200))) |parsed_c| {
+                var parsed = parsed_c;
+                defer parsed.deinit(allocator);
+                for (parsed.records) |rec| {
+                    switch (rec) {
+                        .addr => |a| return a.ip,
+                        .ptr => {},
+                    }
+                }
+            }
+        }
+    }
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+        return if (prefer_ipv6)
+            cidr.IpAddr.parse("::1").?
+        else
+            cidr.IpAddr.parse("127.0.0.1").?;
+    }
+    return error.HostNotResolved;
+}
+
+pub fn resolveHostSyncWithNs(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    prefer_ipv6: bool,
+    ns_override: ?cidr.IpAddr,
+    ns_port: u16,
+) !cidr.IpAddr {
+    return resolveHostSyncWithTimeout(allocator, host, prefer_ipv6, ns_override, ns_port, 750);
+}
+
+pub fn resolveHostSync(allocator: std.mem.Allocator, host: []const u8, prefer_ipv6: bool) !cidr.IpAddr {
+    return resolveHostSyncWithNs(allocator, host, prefer_ipv6, null, 53);
+}
+
+pub fn resolvePtrSyncWithNs(
+    allocator: std.mem.Allocator,
+    ip: cidr.IpAddr,
+    ns_override: ?cidr.IpAddr,
+    ns_port: u16,
+) ![]u8 {
+    var ptr_buf: [128]u8 = undefined;
+    const ptr_name = try formatReversePtrName(ip, &ptr_buf);
+
+    var single_ns: [1]cidr.IpAddr = undefined;
+    var owned_ns: ?[]cidr.IpAddr = null;
+    defer if (owned_ns) |s| allocator.free(s);
+
+    const nameservers: []const cidr.IpAddr = if (ns_override) |n| blk: {
+        single_ns[0] = n;
+        break :blk &single_ns;
+    } else blk: {
+        owned_ns = try loadSystemNameserversAlloc(allocator);
+        break :blk owned_ns.?;
+    };
+
+    for (nameservers) |ns| {
+        if (queryNameserverSync(allocator, ns, ns_port, ptr_name, .ptr, 750)) |parsed_c| {
+            var parsed = parsed_c;
+            defer parsed.deinit(allocator);
+            for (parsed.records) |rec| {
+                switch (rec) {
+                    .ptr => |p| return allocator.dupe(u8, p.name),
+                    .addr => {},
+                }
+            }
+        }
+    }
+    return error.HostNotResolved;
+}
+
+pub fn resolvePtrSync(allocator: std.mem.Allocator, ip: cidr.IpAddr) ![]u8 {
+    return resolvePtrSyncWithNs(allocator, ip, null, 53);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -623,4 +911,153 @@ test "AsyncResolver live loopback UDP DNS query driven by Reactor" {
 
     try std.testing.expect(st.resolved_ok);
     try std.testing.expectEqual([4]u8{ 203, 0, 113, 9 }, st.got_ip);
+}
+
+test "resolveHostSync handles IPv4/IPv6 literals, localhost, and UDP mock server" {
+    const a = std.testing.allocator;
+    const ip4 = try resolveHostSyncWithNs(a, "198.51.100.7", false, null, 53);
+    try std.testing.expectEqual([4]u8{ 198, 51, 100, 7 }, ip4.v4);
+
+    const ip6 = try resolveHostSyncWithNs(a, "2001:db8::1", true, null, 53);
+    try std.testing.expect(ip6 == .v6);
+
+    const lh = try resolveHostSyncWithNs(a, "localhost", false, cidr.IpAddr.parse("127.0.0.1").?, 1);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, lh.v4);
+
+    // Synchronous UDP resolution via loopback mock nameserver thread
+    const mock_srv = try socket.createUdpNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, 0);
+    defer socket.closeFd(mock_srv.fd);
+
+    const Responder = struct {
+        fn run(fd: std.posix.fd_t) void {
+            var q_in: [512]u8 = undefined;
+            for (0..100) |_| {
+                if (socket.recvFromNonBlocking(fd, &q_in) catch null) |pkt| {
+                    var resp: [512]u8 = undefined;
+                    @memcpy(resp[0..pkt.len], q_in[0..pkt.len]);
+                    resp[2] = 0x81;
+                    resp[3] = 0x80;
+                    std.mem.writeInt(u16, resp[6..8], 1, .big);
+                    var p = pkt.len;
+                    resp[p] = 0xC0;
+                    resp[p + 1] = 12;
+                    std.mem.writeInt(u16, resp[p + 2 ..][0..2], 1, .big);
+                    std.mem.writeInt(u16, resp[p + 4 ..][0..2], 1, .big);
+                    std.mem.writeInt(u32, resp[p + 6 ..][0..4], 60, .big);
+                    std.mem.writeInt(u16, resp[p + 10 ..][0..2], 4, .big);
+                    resp[p + 12 ..][0..4].* = .{ 192, 0, 2, 77 };
+                    p += 16;
+                    const peer = pkt.peer.?;
+                    _ = socket.sendToNonBlocking(fd, peer.ip, peer.port, resp[0..p]) catch {};
+                    return;
+                }
+                socket.sleepMs(5);
+            }
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Responder.run, .{mock_srv.fd});
+    const resolved = try resolveHostSyncWithNs(a, "irc.mock.example", false, cidr.IpAddr.parse("127.0.0.1").?, mock_srv.port);
+    th.join();
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 77 }, resolved.v4);
+}
+
+test "RFC 7858 DNS-over-TLS live loopback resolution over ArmorTLS" {
+    const a = std.testing.allocator;
+    const x509_ss = @import("../proto/x509_selfsign.zig");
+    const pem_mod = @import("../proto/pem.zig");
+    const ed_p8 = @import("../proto/ed25519_pkcs8.zig");
+    const Ed25519 = std.crypto.sign.Ed25519;
+
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x21));
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try x509_ss.buildSelfSigned(&cert_buf, .{
+        .common_name = "dns.dot.local",
+        .dns_names = &.{"dns.dot.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{0x11},
+        .key_pair = kp,
+        .is_ca = true,
+    });
+    var cert_pem_buf: [2048]u8 = undefined;
+    const cert_pem = try pem_mod.encode(&cert_pem_buf, "CERTIFICATE", cert_der);
+    var sk_der_buf: [64]u8 = undefined;
+    const sk_der = try ed_p8.encode(&sk_der_buf, kp.secret_key.seed());
+    var key_pem_buf: [256]u8 = undefined;
+    const key_pem = try pem_mod.encode(&key_pem_buf, "PRIVATE KEY", sk_der);
+
+    var srv_ctx = tls_stream.TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(cert_pem, key_pem);
+
+    var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+    defer listener.deinit();
+
+    const DotServer = struct {
+        fn run(alloc: std.mem.Allocator, l: *socket.ListenerSocket, tctx: *const tls_stream.TlsContext) void {
+            var acc_fd: std.posix.fd_t = -1;
+            for (0..100) |_| {
+                if (l.accept() catch null) |acc| {
+                    acc_fd = acc.fd;
+                    break;
+                }
+                socket.sleepMs(5);
+            }
+            if (acc_fd < 0) return;
+            defer socket.closeFd(acc_fd);
+
+            var ts = tls_stream.TlsStream.initServer(alloc, tctx, .{}) catch return;
+            defer ts.deinit();
+            for (0..100) |_| {
+                const hs = ts.stepHandshake(acc_fd) catch return;
+                if (hs == .established) break;
+                socket.sleepMs(5);
+            }
+            if (!ts.handshakeDone()) return;
+
+            var rx: std.ArrayList(u8) = .empty;
+            defer rx.deinit(alloc);
+            var buf: [2048]u8 = undefined;
+            for (0..100) |_| {
+                switch (ts.readPlaintext(acc_fd, &buf) catch return) {
+                    .data => |n| {
+                        rx.appendSlice(alloc, buf[0..n]) catch return;
+                        if (rx.items.len >= 2) {
+                            const qlen = std.mem.readInt(u16, rx.items[0..2], .big);
+                            if (rx.items.len >= 2 + qlen) {
+                                var resp: [512]u8 = undefined;
+                                @memcpy(resp[2 .. 2 + qlen], rx.items[2 .. 2 + qlen]);
+                                resp[4] = 0x81;
+                                resp[5] = 0x80;
+                                std.mem.writeInt(u16, resp[8..10], 1, .big);
+                                var p: usize = 2 + qlen;
+                                resp[p] = 0xC0;
+                                resp[p + 1] = 12;
+                                std.mem.writeInt(u16, resp[p + 2 ..][0..2], 1, .big);
+                                std.mem.writeInt(u16, resp[p + 4 ..][0..2], 1, .big);
+                                std.mem.writeInt(u32, resp[p + 6 ..][0..4], 60, .big);
+                                std.mem.writeInt(u16, resp[p + 10 ..][0..2], 4, .big);
+                                resp[p + 12 ..][0..4].* = .{ 198, 51, 100, 99 };
+                                p += 16;
+                                std.mem.writeInt(u16, resp[0..2], @intCast(p - 2), .big);
+                                _ = ts.writePlaintext(acc_fd, resp[0..p]) catch {};
+                                _ = ts.flush(acc_fd) catch {};
+                                return;
+                            }
+                        }
+                    },
+                    .would_block => socket.sleepMs(5),
+                    .eof => return,
+                }
+            }
+        }
+    };
+
+    const th = try std.Thread.spawn(.{}, DotServer.run, .{ a, &listener, &srv_ctx });
+    var cli_ctx = tls_stream.TlsContext.init(a);
+    defer cli_ctx.deinit();
+    try cli_ctx.loadCaBundleFromMemory(cert_pem);
+    const ip = try resolveDotSync(a, "127.0.0.1", listener.port, "dns.dot.local", "dot.mock.test", false, &cli_ctx, 2000);
+    th.join();
+    try std.testing.expectEqual([4]u8{ 198, 51, 100, 99 }, ip.v4);
 }

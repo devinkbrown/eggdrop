@@ -292,6 +292,7 @@ pub const ModeBatcher = struct {
     allocator: std.mem.Allocator,
     modes_per_line: u16 = 4,
     mode_buf_length: u32 = 200,
+    prevent_mixing: bool = false,
     pending: std.ArrayList(ModeOp) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, modes_per_line: u16, mode_buf_length: u32) ModeBatcher {
@@ -363,8 +364,14 @@ pub const ModeBatcher = struct {
             const sign_cost: usize = if (cur_sign == null or cur_sign.? != op.adding) 1 else 0;
             const param_cost: usize = if (op.param) |p| 1 + p.len else 0;
             const base_len = "MODE ".len + channel.len + 1 + mode_chars.items.len + sign_cost + 1 + params_buf.items.len + param_cost;
+            const is_user_op = (op.mode == 'o' or op.mode == 'h' or op.mode == 'v' or op.mode == 'q' or op.mode == 'a');
+            const mix_break = if (self.prevent_mixing and count > 0) blk: {
+                const prev_c = mode_chars.items[mode_chars.items.len - 1];
+                const prev_user_op = (prev_c == 'o' or prev_c == 'h' or prev_c == 'v' or prev_c == 'q' or prev_c == 'a');
+                break :blk (prev_user_op != is_user_op);
+            } else false;
 
-            if (count > 0 and (count >= self.modes_per_line or base_len > self.mode_buf_length)) {
+            if (count > 0 and (mix_break or count >= self.modes_per_line or base_len > self.mode_buf_length)) {
                 const line = try std.fmt.allocPrint(allocator, "MODE {s} {s}{s}", .{
                     channel,
                     mode_chars.items,

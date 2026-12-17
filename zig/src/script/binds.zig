@@ -134,6 +134,7 @@ pub const BindRegistry = struct {
     next_id: u64 = 1,
     dispatch_depth: u32 = 0,
     needs_gc: bool = false,
+    exclusive_binds: bool = false,
 
     tcl_dispatcher: ?TclDispatchFn = null,
     tcl_ctx: ?*anyopaque = null,
@@ -535,7 +536,7 @@ pub const BindRegistry = struct {
             if (res == .quit) return .quit;
             if (res == .executed) {
                 final_res = .executed;
-                if (!tbl.stackable) return .executed;
+                if (!tbl.stackable or self.exclusive_binds) return .executed;
             }
         }
         return final_res;
@@ -606,4 +607,11 @@ test "BindRegistry stackable vs non-stackable, wildMatchPer, cronMatch, flag fil
 
     try std.testing.expect(reg.unbind("pub", "!ping", "second:ping"));
     try std.testing.expect(!reg.unbind("pub", "!ping", "second:ping"));
+
+    // exclusive_binds stops stackable tables after first matching executed bind
+    reg.exclusive_binds = true;
+    hits_sum = 0;
+    const res_ex = reg.trigger("pubm", "#chan hello   worldwide", &no_flags, .{}, &.{});
+    try std.testing.expectEqual(BindResult.executed, res_ex);
+    try std.testing.expectEqual(@as(usize, 1), hits_sum);
 }

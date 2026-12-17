@@ -14,7 +14,7 @@ Zigdrop (`zig/src/`) implements the complete Eggdrop runtime as a cohesive Zig c
 | Networking & I/O | `net/` (`socket.zig`, `reactor.zig`, `tls_stream.zig`, `dns.zig`) | Non-blocking TCP listeners/clients, `epoll` reactor, TLS stream adapter, async UDP/TCP/DoT resolver |
 | Storage | `store/` (`backend.zig`, `userdb.zig`, `channels.zig`, `bans.zig`, `ignores.zig`) | Crash-safe CRC32 WAL KV store (`wal_kv`) and atomic `#4v:` flat-file store (`flat_file`) |
 | Configuration | `config/` (`config.zig`, `conf2toml.zig`) | Native TOML loader, legacy `.conf` parser/converter, default synthesis, validation |
-| Scripting Engine | `script/` (`tcl.zig`, `tcl_egg.zig`, `egg_api.zig`, `binds.zig`, `python.zig`) | Pure-Zig Tcl 8.6 interpreter, unified 247-command `BotState`, bind registry, optional CPython 3.14 bridge |
+| Scripting Engine | `script/` (`tcl.zig`, `tcl_compat.zig`, `tcl_egg.zig`, `egg_api.zig`, `binds.zig`, `python.zig`) | Pure-Zig Tcl 9.1 interpreter w/ auto-detected Tcl 8.x compat, unified 275-command `BotState`, 69 bind tables, optional CPython 3.14 bridge |
 | IRC Protocol | `irc/` (`parser.zig`, `sasl.zig`, `queue.zig`, `client.zig`) | IRCv3 tag/cap negotiation, IRCX extensions, SASL mechanisms, 4-tier anti-flood queues |
 | DCC & Partyline | `dcc/` (`dcc.zig`, `cmds.zig`) | Telnet/DCC partyline state machine, user auth, `.who`/`.status`/`.console`/`.chpass` etc. |
 | Botnet & Share | `botnet/` (`protocol.zig`, `share.zig`) | Tandem bot links, base64 botnet codecs, userfile delta & resync |
