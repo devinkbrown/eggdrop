@@ -1901,4 +1901,17 @@ test "DccManager parity gaps: listen/tout/lost binds, stealth, paranoid_telnet_f
     net.socket.sleepMs(5);
     try dm.step(null, 1_004_000);
     try std.testing.expect(HrProbe.hits >= 1);
+
+    // 9. DCC .save / .chansave / .chanload support WalKvStore backend
+    const wal_path = ".zig-cache/dcc_wal_test.wal";
+    store.backend.deleteFileIfExists(a, wal_path);
+    defer store.backend.deleteFileIfExists(a, wal_path);
+    cfg.paths.store_backend = .wal_kv;
+    a.free(cfg.paths.wal_path);
+    cfg.paths.wal_path = try a.dupe(u8, wal_path);
+    try dm.handleInputLine(adm_sess, ".save", null);
+    try dm.handleInputLine(adm_sess, ".chansave", null);
+    _ = chans.removeChannel("#paritydcc");
+    try dm.handleInputLine(adm_sess, ".chanload", null);
+    try std.testing.expect(chans.findByDname("#paritydcc") != null);
 }

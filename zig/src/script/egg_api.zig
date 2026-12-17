@@ -1736,40 +1736,19 @@ pub const BotState = struct {
             }
             return .{ .boolean = false };
         } else if (std.mem.eql(u8, name, "save") or std.mem.eql(u8, name, "backup")) {
-            if (self.config.paths.userfile.len > 0) {
-                var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
-                defer ff.deinit();
-                if (std.mem.eql(u8, name, "backup")) {
-                    try ff.backupFile(self.config.paths.userfile);
-                    if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 14); // HOOK_BACKUP
-                }
-                try ff.saveUsers(self.users, self.channels, self.effectiveBotnetNick());
-                if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 8); // HOOK_USERFILE
-            }
+            try self.savePersistentUsers(std.mem.eql(u8, name, "backup"));
             if (self.config.logging.quiet_save == 0) {
                 self.logger.putLog(core.flags.LOG_MISC, "*", "Saving user file...", .{});
             }
             return .none;
         } else if (std.mem.eql(u8, name, "reload")) {
-            if (self.config.paths.userfile.len > 0) {
-                var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
-                defer ff.deinit();
-                try ff.loadUsers(self.users, self.channels);
-            }
+            try self.loadPersistentUsers();
             return .none;
         } else if (std.mem.eql(u8, name, "savechannels")) {
-            if (self.config.paths.chanfile.len > 0) {
-                var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
-                defer ff.deinit();
-                try ff.saveChannels(self.channels, self.effectiveBotnetNick());
-            }
+            try self.savePersistentChannels();
             return .none;
         } else if (std.mem.eql(u8, name, "loadchannels")) {
-            if (self.config.paths.chanfile.len > 0) {
-                var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
-                defer ff.deinit();
-                try ff.loadChannels(self.channels, false);
-            }
+            try self.loadPersistentChannels(false);
             return .none;
         } else if (std.mem.eql(u8, name, "getvar")) {
             const vname = (try self.argStr(args, 0, &tmp)) orelse return .none;
@@ -2250,6 +2229,69 @@ pub const BotState = struct {
             if (std.ascii.eqlIgnoreCase(n.to, to)) c += 1;
         }
         return c;
+    }
+
+    pub fn savePersistentUsers(self: *BotState, with_backup: bool) !void {
+        if (self.config.paths.store_backend == .wal_kv and self.config.paths.wal_path.len > 0) {
+            if (with_backup) {
+                var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
+                defer ff.deinit();
+                ff.file_mode = self.config.paths.userfile_perm;
+                try ff.backupFile(self.config.paths.wal_path);
+                if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 14); // HOOK_BACKUP
+            }
+            var wal = try store.backend.WalKvStore.open(self.allocator, self.config.paths.wal_path);
+            defer wal.deinit();
+            try wal.saveUsers(self.users, self.channels, self.effectiveBotnetNick());
+            try wal.saveChannels(self.channels, self.effectiveBotnetNick());
+            if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 8); // HOOK_USERFILE
+        } else if (self.config.paths.userfile.len > 0) {
+            var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
+            defer ff.deinit();
+            ff.file_mode = self.config.paths.userfile_perm;
+            if (with_backup) {
+                try ff.backupFile(self.config.paths.userfile);
+                if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 14); // HOOK_BACKUP
+            }
+            try ff.saveUsers(self.users, self.channels, self.effectiveBotnetNick());
+            if (self.hooks.mod_hook_fn) |mf| mf(self.hooks.mod_ctx, 8); // HOOK_USERFILE
+        }
+    }
+
+    pub fn loadPersistentUsers(self: *BotState) !void {
+        if (self.config.paths.store_backend == .wal_kv and self.config.paths.wal_path.len > 0) {
+            var wal = try store.backend.WalKvStore.open(self.allocator, self.config.paths.wal_path);
+            defer wal.deinit();
+            try wal.loadUsers(self.users, self.channels);
+        } else if (self.config.paths.userfile.len > 0) {
+            var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
+            defer ff.deinit();
+            try ff.loadUsers(self.users, self.channels);
+        }
+    }
+
+    pub fn savePersistentChannels(self: *BotState) !void {
+        if (self.config.paths.store_backend == .wal_kv and self.config.paths.wal_path.len > 0) {
+            var wal = try store.backend.WalKvStore.open(self.allocator, self.config.paths.wal_path);
+            defer wal.deinit();
+            try wal.saveChannels(self.channels, self.effectiveBotnetNick());
+        } else if (self.config.paths.chanfile.len > 0) {
+            var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
+            defer ff.deinit();
+            try ff.saveChannels(self.channels, self.effectiveBotnetNick());
+        }
+    }
+
+    pub fn loadPersistentChannels(self: *BotState, reload: bool) !void {
+        if (self.config.paths.store_backend == .wal_kv and self.config.paths.wal_path.len > 0) {
+            var wal = try store.backend.WalKvStore.open(self.allocator, self.config.paths.wal_path);
+            defer wal.deinit();
+            try wal.loadChannels(self.channels, reload);
+        } else if (self.config.paths.chanfile.len > 0) {
+            var ff = try store.backend.FlatFileStore.init(self.allocator, self.config.paths.userfile, self.config.paths.chanfile);
+            defer ff.deinit();
+            try ff.loadChannels(self.channels, reload);
+        }
     }
 
     fn getUserEntry(self: *const BotState, u: *store.userdb.UserRec, entry: []const u8, subkey: ?[]const u8) !EggValue {
@@ -2814,4 +2856,62 @@ test "BotState dispatches module hooks 107, 109, 110, 111, 114, 115, 116, 117" {
     for ([_]u8{ 107, 109, 110, 111, 114, 115, 116, 117 }) |hid| {
         try std.testing.expect((HookMask.mask & (@as(u32, 1) << @intCast(hid - 100))) != 0);
     }
+}
+
+test "BotState save/backup/reload/savechannels/loadchannels support WalKvStore backend" {
+    const a = std.testing.allocator;
+    const wal_path = ".zig-cache/egg_api_wal_test.wal";
+    const bak_path = ".zig-cache/egg_api_wal_test.wal~bak";
+    store.backend.deleteFileIfExists(a, wal_path);
+    store.backend.deleteFileIfExists(a, bak_path);
+    defer {
+        store.backend.deleteFileIfExists(a, wal_path);
+        store.backend.deleteFileIfExists(a, bak_path);
+    }
+
+    var cfg = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    cfg.paths.store_backend = .wal_kv;
+    a.free(cfg.paths.wal_path);
+    cfg.paths.wal_path = try a.dupe(u8, wal_path);
+
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try binds_mod.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+
+    _ = try users.addUser("WalUser", "*!*@wal.org", core.flags.USER_MASTER);
+    const wch = try chans.addChannel("#walchan");
+    wch.idle_kick = 33;
+
+    var sv = try bot.call("save", &.{});
+    sv.deinit(a);
+    var bk = try bot.call("backup", &.{});
+    bk.deinit(a);
+    var sc = try bot.call("savechannels", &.{});
+    sc.deinit(a);
+
+    // Clear in-memory DBs and reload cleanly from WAL
+    _ = users.delUser("WalUser");
+    _ = chans.removeChannel("#walchan");
+    try std.testing.expect(users.getByHandle("WalUser") == null);
+    try std.testing.expect(chans.findByDname("#walchan") == null);
+
+    var rl = try bot.call("reload", &.{});
+    rl.deinit(a);
+    var lc = try bot.call("loadchannels", &.{});
+    lc.deinit(a);
+
+    try std.testing.expect(users.getByHandle("WalUser") != null);
+    try std.testing.expectEqual(@as(u32, 33), chans.findByDname("#walchan").?.idle_kick);
 }

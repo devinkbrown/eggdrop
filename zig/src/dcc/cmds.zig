@@ -427,12 +427,7 @@ pub fn dispatchDotCommand(
         }
     } else if (std.ascii.eqlIgnoreCase(cmd, "save")) {
         if (!requireMaster(&fr)) return mgr.sendIdx(e.idx, "Permission denied.");
-        if (mgr.bot.config.paths.userfile.len > 0) {
-            const uf = try mgr.bot.users.writeUserfileV4(mgr.allocator, mgr.bot.channels, mgr.bot.effectiveBotnetNick());
-            defer mgr.allocator.free(uf);
-            try store.backend.atomicWriteFile(mgr.allocator, mgr.bot.config.paths.userfile, uf, 0o600);
-        }
-        if (mgr.bot.hooks.mod_hook_fn) |mf| mf(mgr.bot.hooks.mod_ctx, 8); // HOOK_USERFILE
+        try mgr.bot.savePersistentUsers(false);
         if (mgr.bot.config.logging.quiet_save == 0) {
             mgr.bot.logger.putLog(core.flags.LOG_MISC, "*", "Saving user file...", .{});
         }
@@ -770,22 +765,11 @@ pub fn dispatchDotCommand(
         }
     } else if (std.ascii.eqlIgnoreCase(cmd, "reload")) {
         if (!requireMaster(&fr)) return mgr.sendIdx(e.idx, "Permission denied.");
-        if (mgr.bot.config.paths.userfile.len > 0) {
-            var ff = try store.backend.FlatFileStore.init(mgr.allocator, mgr.bot.config.paths.userfile, mgr.bot.config.paths.chanfile);
-            defer ff.deinit();
-            try ff.loadUsers(mgr.bot.users, mgr.bot.channels);
-        }
+        try mgr.bot.loadPersistentUsers();
         try mgr.sendIdx(e.idx, "Reloaded userfile.");
     } else if (std.ascii.eqlIgnoreCase(cmd, "backup")) {
         if (!requireMaster(&fr)) return mgr.sendIdx(e.idx, "Permission denied.");
-        if (mgr.bot.config.paths.userfile.len > 0) {
-            var ff = try store.backend.FlatFileStore.init(mgr.allocator, mgr.bot.config.paths.userfile, mgr.bot.config.paths.chanfile);
-            defer ff.deinit();
-            try ff.backupFile(mgr.bot.config.paths.userfile);
-            if (mgr.bot.hooks.mod_hook_fn) |mf| mf(mgr.bot.hooks.mod_ctx, 14); // HOOK_BACKUP
-            try ff.saveUsers(mgr.bot.users, mgr.bot.channels, mgr.bot.effectiveBotnetNick());
-            if (mgr.bot.hooks.mod_hook_fn) |mf| mf(mgr.bot.hooks.mod_ctx, 8); // HOOK_USERFILE
-        }
+        try mgr.bot.savePersistentUsers(true);
         if (mgr.bot.config.logging.quiet_save == 0) {
             mgr.bot.logger.putLog(core.flags.LOG_MISC, "*", "Backing up user file...", .{});
         }
@@ -807,22 +791,18 @@ pub fn dispatchDotCommand(
         try mgr.sendIdx(e.idx, "Flushed outgoing IRC queues.");
     } else if (std.ascii.eqlIgnoreCase(cmd, "chansave")) {
         if (!requireMaster(&fr)) return mgr.sendIdx(e.idx, "Permission denied.");
-        if (mgr.bot.config.paths.chanfile.len == 0) {
+        if (mgr.bot.config.paths.store_backend == .flat_file and mgr.bot.config.paths.chanfile.len == 0) {
             try mgr.sendIdx(e.idx, "No chanfile configured.");
         } else {
-            var st = try store.backend.FlatFileStore.init(mgr.allocator, mgr.bot.config.paths.userfile, mgr.bot.config.paths.chanfile);
-            defer st.deinit();
-            try st.saveChannels(mgr.bot.channels, mgr.bot.effectiveBotnetNick());
+            try mgr.bot.savePersistentChannels();
             try mgr.sendIdx(e.idx, "Saved channel file.");
         }
     } else if (std.ascii.eqlIgnoreCase(cmd, "chanload")) {
         if (!requireMaster(&fr)) return mgr.sendIdx(e.idx, "Permission denied.");
-        if (mgr.bot.config.paths.chanfile.len == 0) {
+        if (mgr.bot.config.paths.store_backend == .flat_file and mgr.bot.config.paths.chanfile.len == 0) {
             try mgr.sendIdx(e.idx, "No chanfile configured.");
         } else {
-            var st = try store.backend.FlatFileStore.init(mgr.allocator, mgr.bot.config.paths.userfile, mgr.bot.config.paths.chanfile);
-            defer st.deinit();
-            try st.loadChannels(mgr.bot.channels, true);
+            try mgr.bot.loadPersistentChannels(true);
             try mgr.sendIdx(e.idx, "Reloaded channel file.");
         }
     } else if (std.ascii.eqlIgnoreCase(cmd, "chanlist")) {

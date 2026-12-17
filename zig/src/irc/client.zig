@@ -1853,13 +1853,22 @@ pub const IrcClient = struct {
         try m.setStr(&m.handle, if (u) |ur| ur.handle else "*");
         try self.syncChannelToBotState(ch);
 
-        // IRCX autoowner & clear juped state on own join if configured.
-        if (self.bot.channels.findByDname(ch.dname)) |crec| {
-            if (crec.flags.seen) self.bot.recordSeen(pref.nick, ch.dname, "left");
-        }
+        // IRCX autoowner, initial mode/list sync, & clear juped state on own join.
         if (core.rfc1459.eqlMapped(pref.nick, self.bot.botnick, self.isupport.casemapping)) {
             ch.juped = false;
             try self.markChannelJuped(ch.dname, false);
+            self.sendFmt(.mode, "MODE {s}", .{ch.dname}) catch {};
+            self.sendFmt(.mode, "MODE {s} +b", .{ch.dname}) catch {};
+            if (self.bot.config.irc.use_exempts and
+                (std.mem.indexOfScalar(u8, self.isupport.chanmodes_a, 'e') != null or self.isupport.tokens.contains("EXCEPTS")))
+            {
+                self.sendFmt(.mode, "MODE {s} +e", .{ch.dname}) catch {};
+            }
+            if (self.bot.config.irc.use_invites and
+                (std.mem.indexOfScalar(u8, self.isupport.chanmodes_a, 'I') != null or self.isupport.tokens.contains("INVEX")))
+            {
+                self.sendFmt(.mode, "MODE {s} +I", .{ch.dname}) catch {};
+            }
             if (self.bot.channels.findByDname(ch.dname)) |crec| {
                 if (crec.ircx_ownerkey.len > 0 and self.isupport.ircx) {
                     try self.sendIrcxProp(ch.dname, "OWNERKEY", crec.ircx_ownerkey);
@@ -3793,4 +3802,49 @@ test "IrcClient distinct +a (admin) vs +q (owner), numeric 800 ircx_enabled, and
     defer ps.deinit(a);
     try cli.step(1_001_000, false);
     try std.testing.expect(QProbe.qserv_hits >= 1);
+}
+
+test "IrcClient own JOIN triggers MODE +b/+e/+I sync and records seen=joined without stray left" {
+    const a = std.testing.allocator;
+    var cfg = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    cfg.irc.use_exempts = true;
+    cfg.irc.use_invites = true;
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    const crec = try chans.addChannel("#sync");
+    crec.flags.seen = true;
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+    bot.now_override_s = 1000;
+
+    var cli = try IrcClient.init(a, &bot, .{});
+    defer cli.deinit();
+
+    try cli.handleLine(":irc.srv 005 Zigdrop EXCEPTS=e INVEX=I CHANMODES=beI,k,l,mnt :are supported", 1_000_000);
+    _ = cli.queue.clear(null);
+    try cli.handleLine(":Zigdrop!~z@bot JOIN #sync", 1_001_000);
+
+    try std.testing.expectEqualStrings("joined", bot.live_seen.get("zigdrop").?.action);
+    var saw_m = false;
+    var saw_b = false;
+    var saw_e = false;
+    var saw_i = false;
+    for (cli.queue.mode_q.items) |l| {
+        if (std.mem.eql(u8, l, "MODE #sync")) saw_m = true;
+        if (std.mem.eql(u8, l, "MODE #sync +b")) saw_b = true;
+        if (std.mem.eql(u8, l, "MODE #sync +e")) saw_e = true;
+        if (std.mem.eql(u8, l, "MODE #sync +I")) saw_i = true;
+    }
+    try std.testing.expect(saw_m and saw_b and saw_e and saw_i);
 }

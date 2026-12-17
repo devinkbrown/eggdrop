@@ -549,6 +549,7 @@ pub const ZigdropRuntime = struct {
 
         if (self.cfg.webui.enabled) {
             const wip = core.cidr.IpAddr.parse(self.cfg.webui.listen) orelse core.cidr.IpAddr.parse("127.0.0.1").?;
+            self.webui_srv.use_tls = self.cfg.webui.tls;
             _ = self.webui_srv.listen(wip, self.cfg.webui.port) catch {};
         }
     }
@@ -572,8 +573,9 @@ pub const ZigdropRuntime = struct {
         }
 
         // Handle IRC connection / reconnect cycle if enabled.
+        const reconnect_at = @max(self.irc_reconnect_at_ms, self.irc_client.reconnect_after_ms);
         if (self.opts.enable_irc_autoconnect and self.irc_client.conn_state == .disconnected and self.irc_client.servers.items.len > 0) {
-            if (now_ms >= self.irc_reconnect_at_ms) {
+            if (now_ms >= reconnect_at) {
                 self.irc_client.connectNextServer(&self.reactor) catch {
                     self.irc_reconnect_at_ms = now_ms + @as(i64, @max(self.cfg.irc.server_cycle_wait, 5)) * 1000;
                 };
@@ -582,7 +584,8 @@ pub const ZigdropRuntime = struct {
 
         if (self.irc_client.fd >= 0) {
             self.irc_client.step(now_ms, irc_writable) catch {
-                self.irc_reconnect_at_ms = now_ms + @as(i64, @max(self.cfg.irc.server_cycle_wait, 5)) * 1000;
+                const fallback = now_ms + @as(i64, @max(self.cfg.irc.server_cycle_wait, 5)) * 1000;
+                self.irc_reconnect_at_ms = @max(fallback, self.irc_client.reconnect_after_ms);
             };
         }
 
@@ -1142,4 +1145,23 @@ test "ZigdropRuntime TlsContext ciphers/dhparam config wiring and WebUI HOOK_WEB
     }
     try std.testing.expect(WsProbe.unframe_hits >= 1);
     try std.testing.expect(WsProbe.frame_hits >= 1);
+
+    // 3. webui.tls propagates to webui_srv.use_tls in startListeners and reconnect_after_ms defers reconnect
+    rt.cfg.webui.enabled = true;
+    rt.cfg.webui.tls = true;
+    rt.cfg.webui.port = 0;
+    rt.openConfiguredListeners();
+    try std.testing.expect(rt.webui_srv.use_tls);
+
+    try rt.irc_client.servers.append(a, .{
+        .host = try a.dupe(u8, "127.0.0.1"),
+        .port = 1,
+        .use_tls = false,
+        .password = try a.dupe(u8, ""),
+    });
+    rt.opts.enable_irc_autoconnect = true;
+    rt.irc_reconnect_at_ms = 0;
+    rt.irc_client.reconnect_after_ms = 1_800_000_000_000;
+    try rt.tick(1_700_001_000 * 1000);
+    try std.testing.expectEqual(@import("irc/client.zig").ConnState.disconnected, rt.irc_client.conn_state);
 }
