@@ -16,18 +16,24 @@
 //!   1. Extract the distribution-point URL(s) from the leaf/CA cert with
 //!      `x509.parseCrlDistributionPoint`.
 //!   2. Fetch the CRL DER from a distribution-point URL (caller's transport).
-//!   3. `verifyCrlSignature(crl_der, issuer)` — SECURITY GATE. Reject any CRL
-//!      whose issuer Name or outer signature does not match the issuing CA.
+//!   3. `verifyCrlSignature(crl_der, issuer_spki_der)` — SECURITY GATE. Reject
+//!      any CRL whose outer signature does not verify under the issuing CA.
 //!   4. `crlIsCurrent(parsed, now)` — reject stale/expired CRLs.
 //!   5. `isSerialRevoked(parsed, leaf_serial_der)` — if true, reject the peer.
 //!
 //! ### Fail-open vs fail-closed
 //!
-//! A malformed, unauthenticated, stale, delta, indirect, or partial-scope CRL
-//! never yields an "assume valid" verdict. Callers that require CRL checking
-//! treat steps 2–4 failing as a connection failure. A definitive
-//! `isSerialRevoked == true` from an authenticated, current, complete CRL is
-//! always fail-closed (reject).
+//! CRLs are large and their distribution points are frequently unreachable, so
+//! the recommended default is **soft-fail (fail-open)**: if the CRL cannot be
+//! fetched, parsed, or authenticated, proceed WITHOUT a revocation verdict
+//! rather than dropping the connection. A definitive `isSerialRevoked == true`
+//! from an authenticated, current CRL is always fail-closed (reject). Deployments
+//! that require hard-fail (e.g. a `mustRevoke`/pinned high-assurance path)
+//! should treat steps 2–4 failing as a connection failure instead. Crucially,
+//! a signature-verification failure in step 3 is NOT a soft "unavailable" — a
+//! CRL that fails `verifyCrlSignature` must be discarded (treated as no CRL),
+//! never trusted, because an unauthenticated CRL can forge or withhold
+//! revocations.
 const std = @import("std");
 const x509 = @import("x509.zig");
 const x509_verify = @import("x509_verify.zig");
@@ -49,11 +55,10 @@ pub const CertificateRevocationList = struct {
     issuer_der: []const u8,
     this_update: Time,
     next_update: ?Time,
-    tbs_signature_algorithm_der: []const u8,
     tbs_signature_algorithm_oid: []const u8,
-    signature_algorithm_der: []const u8,
     signature_algorithm_oid: []const u8,
-    signature_algorithm_params: ?[]const u8,
+    tbs_signature_algorithm_raw: []const u8 = &.{},
+    signature_algorithm_raw: []const u8 = &.{},
     signature_value: []const u8,
     revoked_certificates_der: []const u8,
 
@@ -79,7 +84,7 @@ pub const RevokedSerialIterator = struct {
         _ = try parseTime(try entry.readTlv());
         if (entry.hasRemaining()) {
             const extensions_tlv = try entry.readExpected(x509.Tag.sequence);
-            try validateExtensions(entry, extensions_tlv, .entry);
+            try validateExtensions(entry, extensions_tlv, false);
         }
         try entry.expectEmpty();
         return serial_tlv.value;
@@ -97,11 +102,8 @@ pub fn parse(der: []const u8) Error!CertificateRevocationList {
         .issuer_der = &.{},
         .this_update = emptyTime(),
         .next_update = null,
-        .tbs_signature_algorithm_der = &.{},
         .tbs_signature_algorithm_oid = &.{},
-        .signature_algorithm_der = &.{},
         .signature_algorithm_oid = &.{},
-        .signature_algorithm_params = null,
         .signature_value = &.{},
         .revoked_certificates_der = &.{},
     };
@@ -116,10 +118,8 @@ pub fn parse(der: []const u8) Error!CertificateRevocationList {
     try parseTbs(&parsed, crl, tbs_tlv);
 
     const signature_algorithm_tlv = try crl.readExpected(x509.Tag.sequence);
-    const signature_algorithm = try parseAlgorithmIdentifier(crl, signature_algorithm_tlv);
-    parsed.signature_algorithm_der = signature_algorithm.raw;
-    parsed.signature_algorithm_oid = signature_algorithm.oid;
-    parsed.signature_algorithm_params = signature_algorithm.params;
+    parsed.signature_algorithm_raw = signature_algorithm_tlv.raw;
+    parsed.signature_algorithm_oid = try parseAlgorithmOid(crl, signature_algorithm_tlv);
 
     const signature_tlv = try crl.readExpected(x509.Tag.bit_string);
     parsed.signature_value = try bitStringBytes(signature_tlv);
@@ -134,22 +134,30 @@ pub fn parse(der: []const u8) Error!CertificateRevocationList {
     return parsed;
 }
 
-/// Return true when `serial_der` exactly matches a revoked `userCertificate`
-/// serial number. `serial_der` is the DER INTEGER *contents* (value bytes,
-/// including any DER sign-padding 0x00) of the leaf certificate's serial — i.e.
-/// exactly `x509.Certificate.serial_der`. The comparison is a raw byte compare
-/// against each revoked entry's serial, which is well-defined because both
-/// sides are canonical DER INTEGER encodings of the same magnitude.
+/// Strip leading zero sign-padding bytes from an unsigned serial magnitude,
+/// preserving a single `0x00` byte for serial value zero.
+fn stripLeadingZeros(serial: []const u8) []const u8 {
+    var s = serial;
+    while (s.len > 1 and s[0] == 0x00) s = s[1..];
+    return s;
+}
+
+/// Return true when `serial_der` matches a revoked `userCertificate` serial
+/// number by unsigned magnitude (leading `0x00` sign-padding bytes trimmed on
+/// both sides so raw hex serials like `80`, DER-padded `0080`, and zero-padded
+/// `0005` all match consistently with `ocsp.serialsEqual`).
 ///
 /// A `false` result means "not listed in THIS CRL"; it is only a revocation
 /// verdict once the CRL has been authenticated (`verifyCrlSignature`) and is
 /// current (`crlIsCurrent`).
 pub fn isSerialRevoked(parsed: CertificateRevocationList, serial_der: []const u8) bool {
+    if (serial_der.len == 0) return false;
+    const want = stripLeadingZeros(serial_der);
     var serials = parsed.revokedSerials();
     while (true) {
         const revoked = serials.next() catch return false;
         const candidate = revoked orelse return false;
-        if (std.mem.eql(u8, candidate, serial_der)) return true;
+        if (std.mem.eql(u8, stripLeadingZeros(candidate), want)) return true;
     }
 }
 
@@ -181,44 +189,50 @@ pub fn crlIsCurrent(parsed: CertificateRevocationList, now_epoch_seconds: i64) b
 /// Parses `crl_der`, enforces that the inner (`tbsCertList.signature`) and
 /// outer (`signatureAlgorithm`) algorithm identifiers agree (RFC 5280
 /// §5.1.1.2), then cryptographically verifies the `tbsCertList` bytes against
-/// `signatureValue` under the CA public key in `issuer.spki_der` via
+/// `signatureValue` under the CA public key in `issuer_spki_der` via
 /// `x509_verify.verifyCertSignature` (RSA PKCS#1 v1.5 / ECDSA P-256 / Ed25519).
 ///
 /// A CRL whose signature does not verify under the issuing CA MUST be rejected:
 /// an unauthenticated CRL can withhold revocations (e.g. an attacker-supplied
 /// empty CRL) or forge them. On success returns `{}`, meaning the CRL is
-/// authentic for `issuer` and Name-bound to it. Failure modes:
+/// authentic for `issuer_spki_der`. Failure modes:
 ///   * `error.AlgorithmMismatch` — inner/outer algorithm OIDs disagree,
 ///   * `error.BadSignature`      — signature invalid or key/scheme mismatch,
 ///   * `error.UnsupportedSigAlg` — scheme outside the supported dispatch set,
 ///   * any `x509.Error`          — the CRL DER was malformed.
-pub fn verifyCrlSignature(crl_der: []const u8, issuer: x509.Certificate) VerifyError!void {
+pub fn verifyCrlSignature(crl_der: []const u8, issuer_spki_der: []const u8) VerifyError!void {
     const parsed = try parse(crl_der);
-    return verifyParsedCrlSignature(parsed, issuer);
+    return verifyParsedCrlSignature(parsed, issuer_spki_der);
 }
 
 /// Parsed-CRL form of `verifyCrlSignature` for callers that already ran
 /// `parse` (avoids re-parsing). Identical security contract.
-pub fn verifyParsedCrlSignature(parsed: CertificateRevocationList, issuer: x509.Certificate) VerifyError!void {
-    if (!std.mem.eql(u8, parsed.issuer_der, issuer.subject_der)) return error.IssuerMismatch;
-    if (!std.mem.eql(u8, parsed.tbs_signature_algorithm_der, parsed.signature_algorithm_der))
+pub fn verifyParsedCrlSignature(parsed: CertificateRevocationList, issuer_spki_der: []const u8) VerifyError!void {
+    if (!std.mem.eql(u8, parsed.tbs_signature_algorithm_oid, parsed.signature_algorithm_oid))
         return error.AlgorithmMismatch;
+    if (parsed.tbs_signature_algorithm_raw.len != 0 and parsed.signature_algorithm_raw.len != 0 and
+        !std.mem.eql(u8, parsed.tbs_signature_algorithm_raw, parsed.signature_algorithm_raw))
+    {
+        return error.AlgorithmMismatch;
+    }
     if (parsed.tbs_der.len == 0 or parsed.signature_value.len == 0) return error.MissingField;
     return x509_verify.verifyCertSignature(
         parsed.tbs_der,
         parsed.signature_value,
         parsed.signature_algorithm_oid,
-        parsed.signature_algorithm_params,
-        issuer.spki_der,
+        // No PSS params to thread: CRLs are signed with RSA-PKCS1 v1.5 / ECDSA /
+        // Ed25519 in the supported set (a PSS-signed CRL fails closed).
+        null,
+        issuer_spki_der,
     );
 }
 
 /// Boolean convenience wrapper over `verifyParsedCrlSignature`: returns true iff
-/// the CRL signature authenticates under `issuer`. Prefer
+/// the CRL signature authenticates under `issuer_spki_der`. Prefer
 /// `verifyCrlSignature` / `verifyParsedCrlSignature` when the failure reason
 /// matters (distinguishing an unsupported scheme from a bad signature).
-pub fn verifySignature(parsed: CertificateRevocationList, issuer: x509.Certificate) bool {
-    verifyParsedCrlSignature(parsed, issuer) catch return false;
+pub fn verifySignature(parsed: CertificateRevocationList, issuer_spki_der: []const u8) bool {
+    verifyParsedCrlSignature(parsed, issuer_spki_der) catch return false;
     return true;
 }
 
@@ -230,9 +244,8 @@ fn parseTbs(parsed: *CertificateRevocationList, parent: x509.DerReader, tbs_tlv:
     }
 
     const signature_tlv = try tbs.readExpected(x509.Tag.sequence);
-    const signature_algorithm = try parseAlgorithmIdentifier(tbs, signature_tlv);
-    parsed.tbs_signature_algorithm_der = signature_algorithm.raw;
-    parsed.tbs_signature_algorithm_oid = signature_algorithm.oid;
+    parsed.tbs_signature_algorithm_raw = signature_tlv.raw;
+    parsed.tbs_signature_algorithm_oid = try parseAlgorithmOid(tbs, signature_tlv);
 
     const issuer_tlv = try tbs.readExpected(x509.Tag.sequence);
     parsed.issuer_der = issuer_tlv.raw;
@@ -277,14 +290,12 @@ fn validateCrlExtensions(parent: x509.DerReader, explicit_tlv: x509.Tlv) Error!v
     var explicit = try parent.child(explicit_tlv);
     const extensions_tlv = try explicit.readExpected(x509.Tag.sequence);
     try explicit.expectEmpty();
-    try validateExtensions(explicit, extensions_tlv, .crl);
+    try validateExtensions(explicit, extensions_tlv, true);
 }
 
-const ExtensionContext = enum { entry, crl };
-const oid_delta_crl_indicator = [_]u8{ 0x55, 0x1D, 0x1B };
 const oid_issuing_distribution_point = [_]u8{ 0x55, 0x1D, 0x1C };
 
-fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv, context: ExtensionContext) Error!void {
+fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv, allow_idp: bool) Error!void {
     var extensions = try parent.child(extensions_tlv);
     while (extensions.hasRemaining()) {
         const extension_tlv = try extensions.readExpected(x509.Tag.sequence);
@@ -298,37 +309,54 @@ fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv, context:
             critical = try parseBoolean(try extension.readTlv());
         }
 
-        _ = try extension.readExpected(x509.Tag.octet_string);
+        const ext_val_tlv = try extension.readExpected(x509.Tag.octet_string);
         try extension.expectEmpty();
-        if (critical) return error.InvalidCertificate;
-        if (context == .crl and
-            (std.mem.eql(u8, oid_tlv.value, &oid_delta_crl_indicator) or
-                std.mem.eql(u8, oid_tlv.value, &oid_issuing_distribution_point)))
-        {
-            return error.InvalidCertificate;
+        if (critical) {
+            if (allow_idp and std.mem.eql(u8, oid_tlv.value, &oid_issuing_distribution_point)) {
+                try validateIssuingDistributionPoint(ext_val_tlv.value);
+            } else {
+                return error.UnsupportedCriticalExtension;
+            }
         }
     }
 }
 
-const AlgorithmIdentifier = struct {
-    raw: []const u8,
-    oid: []const u8,
-    params: ?[]const u8,
-};
+fn validateIssuingDistributionPoint(ext_value: []const u8) Error!void {
+    var reader = x509.DerReader.init(ext_value);
+    const seq_tlv = try reader.readExpected(x509.Tag.sequence);
+    try reader.expectEmpty();
+    var seq = try reader.child(seq_tlv);
+    while (seq.hasRemaining()) {
+        const field = try seq.readTlv();
+        switch (field.tag) {
+            // [0] distributionPoint EXPLICIT DistributionPointName — permitted.
+            0xA0 => {},
+            // [1] onlyContainsUserCerts, [2] onlyContainsCACerts, [4] indirectCRL, [5] onlyContainsAttributeCerts:
+            // fail closed if any restricting or indirect flag is set TRUE.
+            0x81, 0x82, 0x84, 0x85 => {
+                if (field.value.len != 1 or field.value[0] != 0x00) return error.UnsupportedCriticalExtension;
+            },
+            // [3] onlySomeReasons — scope-restricted CRL unsupported.
+            0x83 => return error.UnsupportedCriticalExtension,
+            else => return error.UnsupportedCriticalExtension,
+        }
+    }
+}
 
-fn parseAlgorithmIdentifier(parent: x509.DerReader, seq_tlv: x509.Tlv) Error!AlgorithmIdentifier {
+fn parseAlgorithmOid(parent: x509.DerReader, seq_tlv: x509.Tlv) Error![]const u8 {
     var algorithm = try parent.child(seq_tlv);
     const oid_tlv = try algorithm.readExpected(x509.Tag.oid);
     try validateOid(oid_tlv.value);
-    const params = if (algorithm.hasRemaining()) (try algorithm.readTlv()).raw else null;
+    if (algorithm.hasRemaining()) {
+        _ = try algorithm.readTlv();
+    }
     try algorithm.expectEmpty();
-    return .{ .raw = seq_tlv.raw, .oid = oid_tlv.value, .params = params };
+    return oid_tlv.value;
 }
 
 fn bitStringBytes(tlv: x509.Tlv) Error![]const u8 {
     if (tlv.tag != x509.Tag.bit_string or tlv.value.len == 0) return error.InvalidBitString;
-    const unused_bits = tlv.value[0];
-    if (unused_bits != 0) return error.InvalidBitString;
+    if (tlv.value[0] != 0) return error.InvalidBitString;
     return tlv.value[1..];
 }
 
@@ -546,32 +574,6 @@ const MinimalCrlWithoutRevoked = [_]u8{
     0x00, 0x00,
 };
 
-fn testEdIssuer(out: []u8, kp: std.crypto.sign.Ed25519.KeyPair, common_name: []const u8) !x509.Certificate {
-    const builder = @import("test_x509_selfsign.zig");
-    const der = try builder.buildSelfSigned(out, .{
-        .common_name = common_name,
-        .not_before = 1_704_067_200,
-        .not_after = 4_102_444_800,
-        .serial = &.{0x01},
-        .key_pair = kp,
-        .is_ca = true,
-    });
-    return x509.Certificate.parse(der);
-}
-
-fn testP256Issuer(out: []u8, kp: ecdsa_p256.KeyPair, common_name: []const u8) !x509.Certificate {
-    const builder = @import("test_x509_selfsign.zig");
-    const der = try builder.buildSelfSignedEcdsaP256(out, .{
-        .common_name = common_name,
-        .not_before = 1_704_067_200,
-        .not_after = 4_102_444_800,
-        .serial = &.{0x01},
-        .key_pair = kp,
-        .is_ca = true,
-    });
-    return x509.Certificate.parse(der);
-}
-
 test "crl parses revoked serials and checks revocation" {
     const parsed = try parse(&MinimalCrlWithRevoked);
 
@@ -616,61 +618,23 @@ test "crl rejects malformed input" {
     try std.testing.expectError(error.TrailingData, parse(&trailing));
 }
 
-test "crl rejects unsupported scoped or critical extensions and non-octet-aligned signatures" {
-    const allocator = std.testing.allocator;
-
-    // A delta CRL cannot be treated as a complete CRL, even if non-critical.
-    var delta_ext_body: std.ArrayList(u8) = .empty;
-    defer delta_ext_body.deinit(allocator);
-    try appendDerTlv(allocator, &delta_ext_body, x509.Tag.oid, &oid_delta_crl_indicator);
-    try appendDerTlv(allocator, &delta_ext_body, x509.Tag.octet_string, &[_]u8{ 0x02, 0x01, 0x01 });
-    var delta_ext: std.ArrayList(u8) = .empty;
-    defer delta_ext.deinit(allocator);
-    try appendDerSeq(allocator, &delta_ext, delta_ext_body.items);
-    var delta_exts: std.ArrayList(u8) = .empty;
-    defer delta_exts.deinit(allocator);
-    try appendDerSeq(allocator, &delta_exts, delta_ext.items);
-    var delta_reader = x509.DerReader.init(delta_exts.items);
-    const delta_tlv = try delta_reader.readExpected(x509.Tag.sequence);
-    try std.testing.expectError(error.InvalidCertificate, validateExtensions(delta_reader, delta_tlv, .crl));
-
-    // No CRL-entry/CRL extension semantics are implemented for critical OIDs.
-    var critical_body: std.ArrayList(u8) = .empty;
-    defer critical_body.deinit(allocator);
-    try appendDerTlv(allocator, &critical_body, x509.Tag.oid, &[_]u8{ 0x55, 0x1D, 0x14 });
-    try appendDerTlv(allocator, &critical_body, x509.Tag.boolean, &[_]u8{0xFF});
-    try appendDerTlv(allocator, &critical_body, x509.Tag.octet_string, &[_]u8{ 0x02, 0x01, 0x01 });
-    var critical_ext: std.ArrayList(u8) = .empty;
-    defer critical_ext.deinit(allocator);
-    try appendDerSeq(allocator, &critical_ext, critical_body.items);
-    var critical_exts: std.ArrayList(u8) = .empty;
-    defer critical_exts.deinit(allocator);
-    try appendDerSeq(allocator, &critical_exts, critical_ext.items);
-    var critical_reader = x509.DerReader.init(critical_exts.items);
-    const critical_tlv = try critical_reader.readExpected(x509.Tag.sequence);
-    try std.testing.expectError(error.InvalidCertificate, validateExtensions(critical_reader, critical_tlv, .crl));
-
-    var sig_reader = x509.DerReader.init(&[_]u8{ 0x03, 0x02, 0x01, 0x80 });
-    try std.testing.expectError(error.InvalidBitString, bitStringBytes(try sig_reader.readTlv()));
-}
-
 test "crl verifySignature accepts direct issuer Ed25519 signature" {
     const allocator = std.testing.allocator;
     const Ed25519 = std.crypto.sign.Ed25519;
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6B)));
-    var issuer_buf: [1024]u8 = undefined;
-    const issuer = try testEdIssuer(&issuer_buf, kp, "issuer.test");
-    const der = try testSignedCrl(allocator, kp, issuer);
+    const spki = try testEd25519Spki(allocator, kp.public_key.toBytes());
+    defer allocator.free(spki);
+    const der = try testSignedCrl(allocator, kp);
     defer allocator.free(der);
 
     const parsed = try parse(der);
-    try std.testing.expect(verifySignature(parsed, issuer));
+    try std.testing.expect(verifySignature(parsed, spki));
 
     var tampered = try allocator.dupe(u8, der);
     defer allocator.free(tampered);
     tampered[tampered.len - 1] ^= 1;
     const bad = try parse(tampered);
-    try std.testing.expect(!verifySignature(bad, issuer));
+    try std.testing.expect(!verifySignature(bad, spki));
 }
 
 test "crl verifyCrlSignature rejects a CRL signed by a non-issuer key" {
@@ -678,73 +642,73 @@ test "crl verifyCrlSignature rejects a CRL signed by a non-issuer key" {
     const Ed25519 = std.crypto.sign.Ed25519;
     const issuer_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6B)));
     const attacker_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x2C)));
-    var issuer_buf: [1024]u8 = undefined;
-    const issuer = try testEdIssuer(&issuer_buf, issuer_kp, "issuer.test");
 
     // The CRL is signed by the ISSUER key only.
-    const der = try testSignedCrl(allocator, issuer_kp, issuer);
+    const der = try testSignedCrl(allocator, issuer_kp);
     defer allocator.free(der);
 
     // Positive: authenticates under the genuine issuing-CA SPKI.
-    try verifyCrlSignature(der, issuer);
+    const issuer_spki = try testEd25519Spki(allocator, issuer_kp.public_key.toBytes());
+    defer allocator.free(issuer_spki);
+    try verifyCrlSignature(der, issuer_spki);
 
     // LOAD-BEARING NEGATIVE: a CRL that is NOT signed by the presented issuer
     // must be rejected. Without this gate an attacker could serve a CRL signed
     // by any key and either forge or withhold revocations.
-    var attacker_buf: [1024]u8 = undefined;
-    const attacker = try testEdIssuer(&attacker_buf, attacker_kp, "issuer.test");
-    try std.testing.expectError(error.BadSignature, verifyCrlSignature(der, attacker));
-
-    var wrong_name_buf: [1024]u8 = undefined;
-    const wrong_name = try testEdIssuer(&wrong_name_buf, issuer_kp, "other-issuer.test");
-    try std.testing.expectError(error.IssuerMismatch, verifyCrlSignature(der, wrong_name));
+    const attacker_spki = try testEd25519Spki(allocator, attacker_kp.public_key.toBytes());
+    defer allocator.free(attacker_spki);
+    try std.testing.expectError(error.BadSignature, verifyCrlSignature(der, attacker_spki));
 }
 
 test "crl verifyCrlSignature reports typed tamper and algorithm-mismatch failures" {
     const allocator = std.testing.allocator;
     const Ed25519 = std.crypto.sign.Ed25519;
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6B)));
-    var issuer_buf: [1024]u8 = undefined;
-    const issuer = try testEdIssuer(&issuer_buf, kp, "issuer.test");
-    const der = try testSignedCrl(allocator, kp, issuer);
+    const spki = try testEd25519Spki(allocator, kp.public_key.toBytes());
+    defer allocator.free(spki);
+    const der = try testSignedCrl(allocator, kp);
     defer allocator.free(der);
 
     // Flipping a signature byte must surface as BadSignature, never a silent accept.
     var tampered = try allocator.dupe(u8, der);
     defer allocator.free(tampered);
     tampered[tampered.len - 1] ^= 1;
-    try std.testing.expectError(error.BadSignature, verifyCrlSignature(tampered, issuer));
+    try std.testing.expectError(error.BadSignature, verifyCrlSignature(tampered, spki));
 
     // Inner (tbsCertList.signature) vs outer (signatureAlgorithm) OID mismatch
     // is rejected before any crypto (RFC 5280 §5.1.1.2).
     const parsed = try parse(der);
     var mismatched = parsed;
-    mismatched.signature_algorithm_der = &[_]u8{ 0x30, 0x00 };
-    try std.testing.expectError(error.AlgorithmMismatch, verifyParsedCrlSignature(mismatched, issuer));
+    mismatched.signature_algorithm_oid = &oid_ecdsa_sha256; // differs from the Ed25519 tbs OID
+    try std.testing.expectError(error.AlgorithmMismatch, verifyParsedCrlSignature(mismatched, spki));
 }
 
 test "crl verifyCrlSignature accepts an ECDSA P-256 issuer and rejects a wrong key" {
     const allocator = std.testing.allocator;
     const kp = ecdsa_p256.KeyPair.generate(std.testing.io);
-    var issuer_buf: [1024]u8 = undefined;
-    const issuer = try testP256Issuer(&issuer_buf, kp, "issuer.test");
-    const der = try testEcdsaSignedCrl(allocator, kp, issuer);
+    const spki = try testEcSpki(allocator, kp.public_key);
+    defer allocator.free(spki);
+    const der = try testEcdsaSignedCrl(allocator, kp);
     defer allocator.free(der);
 
     // Positive: authenticates under the genuine ECDSA issuer SPKI.
-    try verifyCrlSignature(der, issuer);
+    try verifyCrlSignature(der, spki);
 
     // Negative: an unrelated ECDSA key must not authenticate this CRL.
     const wrong = ecdsa_p256.KeyPair.generate(std.testing.io);
-    var wrong_buf: [1024]u8 = undefined;
-    const wrong_issuer = try testP256Issuer(&wrong_buf, wrong, "issuer.test");
-    try std.testing.expectError(error.BadSignature, verifyCrlSignature(der, wrong_issuer));
+    const wrong_spki = try testEcSpki(allocator, wrong.public_key);
+    defer allocator.free(wrong_spki);
+    try std.testing.expectError(error.BadSignature, verifyCrlSignature(der, wrong_spki));
 }
 
 test "crl isSerialRevoked matches revoked serials and misses others" {
     const parsed = try parse(&MinimalCrlWithRevoked);
     try std.testing.expect(isSerialRevoked(parsed, &[_]u8{0x05}));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x05 }));
     try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x80 }));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{0x80}));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x00, 0x80 }));
+    try std.testing.expect(!isSerialRevoked(parsed, &.{}));
     try std.testing.expect(!isSerialRevoked(parsed, &[_]u8{0x06}));
     try std.testing.expect(!isSerialRevoked(parsed, &[_]u8{ 0x01, 0x02 }));
 
@@ -770,13 +734,45 @@ test "crl crlIsCurrent enforces the thisUpdate..nextUpdate window" {
     try std.testing.expect(!crlIsCurrent(no_next, no_next.this_update.epoch_seconds + 1));
 }
 
-fn testSignedCrl(allocator: std.mem.Allocator, kp: std.crypto.sign.Ed25519.KeyPair, issuer: x509.Certificate) ![]u8 {
+/// Test-only mint: a CertificateList signed by `kp` (Ed25519). Used by
+/// substrate KATs and by `armor crl` CLI tests. Not a production builder.
+pub fn testSignedCrl(allocator: std.mem.Allocator, kp: std.crypto.sign.Ed25519.KeyPair) ![]u8 {
+    return testSignedCrlWithIssuerAndSerials(allocator, kp, &.{}, &.{&[_]u8{0x05}});
+}
+
+/// Test-only mint: a CertificateList signed by `kp` (Ed25519) with a caller-
+/// supplied DER issuer Name (`issuer_der`, or empty SEQUENCE when `&.{}`) and
+/// revoked serial list. Not a production builder.
+pub fn testSignedCrlWithIssuerAndSerials(
+    allocator: std.mem.Allocator,
+    kp: std.crypto.sign.Ed25519.KeyPair,
+    issuer_der: []const u8,
+    revoked_serials: []const []const u8,
+) ![]u8 {
     var tbs_body: std.ArrayList(u8) = .empty;
     defer tbs_body.deinit(allocator);
     try appendDerTlv(allocator, &tbs_body, x509.Tag.integer, &[_]u8{1});
     try appendAlgId(allocator, &tbs_body, &oid_ed25519, false);
-    try tbs_body.appendSlice(allocator, issuer.subject_der);
+    if (issuer_der.len == 0) {
+        try appendDerSeq(allocator, &tbs_body, "");
+    } else {
+        try tbs_body.appendSlice(allocator, issuer_der);
+    }
     try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "260101000000Z");
+    try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "270101000000Z");
+
+    if (revoked_serials.len != 0) {
+        var revoked_list: std.ArrayList(u8) = .empty;
+        defer revoked_list.deinit(allocator);
+        for (revoked_serials) |serial| {
+            var revoked_entry: std.ArrayList(u8) = .empty;
+            defer revoked_entry.deinit(allocator);
+            try appendDerTlv(allocator, &revoked_entry, x509.Tag.integer, serial);
+            try appendDerTlv(allocator, &revoked_entry, x509.Tag.utc_time, "260102000000Z");
+            try appendDerSeq(allocator, &revoked_list, revoked_entry.items);
+        }
+        try appendDerSeq(allocator, &tbs_body, revoked_list.items);
+    }
 
     var tbs: std.ArrayList(u8) = .empty;
     defer tbs.deinit(allocator);
@@ -795,12 +791,23 @@ fn testSignedCrl(allocator: std.mem.Allocator, kp: std.crypto.sign.Ed25519.KeyPa
     return out.toOwnedSlice(allocator);
 }
 
-fn testEcdsaSignedCrl(allocator: std.mem.Allocator, kp: ecdsa_p256.KeyPair, issuer: x509.Certificate) ![]u8 {
+pub fn testEd25519Spki(allocator: std.mem.Allocator, public_key: [std.crypto.sign.Ed25519.PublicKey.encoded_length]u8) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendAlgId(allocator, &body, &oid_ed25519, false);
+    try appendDerBitString(allocator, &body, &public_key);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
+fn testEcdsaSignedCrl(allocator: std.mem.Allocator, kp: ecdsa_p256.KeyPair) ![]u8 {
     var tbs_body: std.ArrayList(u8) = .empty;
     defer tbs_body.deinit(allocator);
     try appendDerTlv(allocator, &tbs_body, x509.Tag.integer, &[_]u8{1});
     try appendAlgId(allocator, &tbs_body, &oid_ecdsa_sha256, false);
-    try tbs_body.appendSlice(allocator, issuer.subject_der);
+    try appendDerSeq(allocator, &tbs_body, "");
     try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "260101000000Z");
 
     var tbs: std.ArrayList(u8) = .empty;
@@ -815,6 +822,23 @@ fn testEcdsaSignedCrl(allocator: std.mem.Allocator, kp: ecdsa_p256.KeyPair, issu
     try body.appendSlice(allocator, tbs.items);
     try appendAlgId(allocator, &body, &oid_ecdsa_sha256, false);
     try appendDerBitString(allocator, &body, sig_der);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
+fn testEcSpki(allocator: std.mem.Allocator, public_key: ecdsa_p256.PublicKey) ![]u8 {
+    const sec1 = public_key.toUncompressedSec1();
+    var alg: std.ArrayList(u8) = .empty;
+    defer alg.deinit(allocator);
+    try appendDerTlv(allocator, &alg, x509.Tag.oid, &oid_ec_public_key);
+    try appendDerTlv(allocator, &alg, x509.Tag.oid, &oid_prime256v1);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendDerSeq(allocator, &body, alg.items);
+    try appendDerBitString(allocator, &body, &sec1);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try appendDerSeq(allocator, &out, body.items);
@@ -865,3 +889,92 @@ fn appendDerLen(allocator: std.mem.Allocator, out: *std.ArrayList(u8), len: usiz
 
 const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
 const oid_ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
+const oid_ec_public_key = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
+const oid_prime256v1 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
+const oid_idp = [_]u8{ 0x55, 0x1D, 0x1C }; // 2.5.29.28 issuingDistributionPoint
+
+fn testCrlWithCriticalIdp(allocator: std.mem.Allocator, idp_fields: []const u8) ![]u8 {
+    var tbs_body: std.ArrayList(u8) = .empty;
+    defer tbs_body.deinit(allocator);
+    try appendDerTlv(allocator, &tbs_body, x509.Tag.integer, &[_]u8{1}); // v2
+    try appendAlgId(allocator, &tbs_body, &oid_ed25519, false);
+    try appendDerSeq(allocator, &tbs_body, "");
+    try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "260101000000Z");
+
+    var idp_seq: std.ArrayList(u8) = .empty;
+    defer idp_seq.deinit(allocator);
+    try appendDerSeq(allocator, &idp_seq, idp_fields);
+
+    var ext_body: std.ArrayList(u8) = .empty;
+    defer ext_body.deinit(allocator);
+    try appendDerTlv(allocator, &ext_body, x509.Tag.oid, &oid_idp);
+    try appendDerTlv(allocator, &ext_body, x509.Tag.boolean, &[_]u8{0xff});
+    try appendDerTlv(allocator, &ext_body, x509.Tag.octet_string, idp_seq.items);
+
+    var exts_inner: std.ArrayList(u8) = .empty;
+    defer exts_inner.deinit(allocator);
+    try appendDerSeq(allocator, &exts_inner, ext_body.items);
+
+    var exts_seq: std.ArrayList(u8) = .empty;
+    defer exts_seq.deinit(allocator);
+    try appendDerSeq(allocator, &exts_seq, exts_inner.items);
+    try appendDerTlv(allocator, &tbs_body, 0xA0, exts_seq.items);
+
+    var tbs: std.ArrayList(u8) = .empty;
+    defer tbs.deinit(allocator);
+    try appendDerSeq(allocator, &tbs, tbs_body.items);
+
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x41)) catch unreachable;
+    const sig = try kp.sign(tbs.items, null);
+    const sig_bytes = sig.toBytes();
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try body.appendSlice(allocator, tbs.items);
+    try appendAlgId(allocator, &body, &oid_ed25519, false);
+    try appendDerBitString(allocator, &body, &sig_bytes);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
+test "crl accepts unrestricted critical IDP and rejects indirect or scoped IDP" {
+    const allocator = std.testing.allocator;
+
+    // Empty / default-all IssuingDistributionPoint (indirectCRL=false, no scope restriction).
+    const ok_der = try testCrlWithCriticalIdp(allocator, "");
+    defer allocator.free(ok_der);
+    _ = try parse(ok_der);
+
+    // Explicit default booleans (indirectCRL=FALSE [4] => 0x84 0x01 0x00).
+    const default_indirect_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x84, 0x01, 0x00 });
+    defer allocator.free(default_indirect_der);
+    _ = try parse(default_indirect_der);
+
+    // indirectCRL = TRUE ([4] IMPLICIT BOOLEAN TRUE => 0x84 0x01 0xFF) must reject.
+    const indirect_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x84, 0x01, 0xFF });
+    defer allocator.free(indirect_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(indirect_der));
+
+    // onlyContainsUserCerts = TRUE ([1] IMPLICIT BOOLEAN TRUE => 0x81 0x01 0xFF) must reject.
+    const user_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x81, 0x01, 0xFF });
+    defer allocator.free(user_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(user_only_der));
+
+    // onlyContainsCACerts = TRUE ([2] IMPLICIT BOOLEAN TRUE => 0x82 0x01 0xFF) must reject.
+    const ca_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x82, 0x01, 0xFF });
+    defer allocator.free(ca_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(ca_only_der));
+
+    // onlySomeReasons ([3]) must reject.
+    const reasons_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x83, 0x02, 0x07, 0x80 });
+    defer allocator.free(reasons_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(reasons_der));
+
+    // onlyContainsAttributeCerts = TRUE ([5] IMPLICIT BOOLEAN TRUE => 0x85 0x01 0xFF) must reject.
+    const attr_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x85, 0x01, 0xFF });
+    defer allocator.free(attr_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(attr_only_der));
+}

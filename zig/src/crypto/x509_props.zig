@@ -71,7 +71,7 @@ test "parse accepts arbitrary bytes or returns typed X.509 errors" {
     }
 }
 
-test "structured mutations remain memory-safe and return typed parser outcomes" {
+test "structured corrupt certificates stay fail-closed" {
     var prng = std.Random.DefaultPrng.init(seed ^ 0x51504f50);
     const random = prng.random();
     var cert_buf: [512]u8 = undefined;
@@ -100,7 +100,7 @@ test "hand-crafted valid-ish DER certificates parse and keep slices in input" {
     const cert = try x509.parse(with_san);
     try expectCertificateSlicesWithin(with_san, cert);
     try std.testing.expectEqualSlices(u8, &.{ 0x2b, 0x65, 0x70 }, cert.signature_algorithm_oid);
-    try std.testing.expectEqualSlices(u8, "eggdrop.test", cert.san_dns[0]);
+    try std.testing.expectEqualSlices(u8, "onyx.test", cert.san_dns[0]);
     try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, cert.san_ips[0].slice());
     try std.testing.expect(cert.basic_constraints_ca);
 }
@@ -194,7 +194,6 @@ fn expectX509Error(err: x509.Error) void {
         error.InvalidCertificate,
         error.MissingField,
         error.TooManySan,
-        error.TooManyExtensions,
         error.InvalidName,
         error.InvalidIpAddress,
         error.PemBeginMissing,
@@ -203,6 +202,7 @@ fn expectX509Error(err: x509.Error) void {
         error.OutputTooSmall,
         error.UnsupportedKey,
         error.InvalidKey,
+        error.UnsupportedCriticalExtension,
         => {},
     }
 }
@@ -418,7 +418,7 @@ fn buildExtensions(out: []u8) BuilderError![]const u8 {
 fn buildSubjectAltNameExtension(out: []u8) BuilderError![]const u8 {
     var names_body_buf: [48]u8 = undefined;
     var names_body = DerBuilder.init(&names_body_buf);
-    try names_body.tlv(x509.Tag.san_dns_name, "eggdrop.test");
+    try names_body.tlv(x509.Tag.san_dns_name, "onyx.test");
     try names_body.tlv(x509.Tag.san_ip_address, &.{ 127, 0, 0, 1 });
 
     var names_seq_buf: [56]u8 = undefined;

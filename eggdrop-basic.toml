@@ -1,22 +1,24 @@
-# Eggdrop TOML configuration file
-# This is the modern alternative to eggdrop-basic.conf.
+# Zigdrop TOML configuration file (starter template)
+# This is the modern starter alternative to eggdrop-basic.conf.
 #
-# Run the bot with:
-#   eggdrop mybot.toml          (reads TOML automatically; user file created on first run)
+# Run Zigdrop with:
+#   ./zig/zig-out/bin/zigdrop -n -m mybot.toml
 #
-# No chmod needed — the bot reads this file directly; it is NOT
-# executed as a script.
+# Validate or generate configs:
+#   ./zig/zig-out/bin/zigdrop --check-config mybot.toml
+#   ./zig/zig-out/bin/zigdrop -w 8080 mybot.toml
+#   ./zig/zig-out/bin/zigdrop --convert-conf mybot.conf mybot.toml
 #
-# To generate a personalised copy interactively, run:
-#   eggdrop --setup mybot.toml
-#
-# Full reference for every setting: doc/settings/
+# Full reference: doc/CONFIGURATION.md
 
 # ---------------------------------------------------------------------------
 # Modules
 # ---------------------------------------------------------------------------
 # List the modules to load at startup.  Comment out (prefix with #) any
 # module you don't need.  Module files live in the modules/ directory.
+
+# Built-in modules run directly in pure Zig (all 23 Eggdrop modules included).
+# Drop-in custom C `.so` modules live in mod_path (default: zig/zig-out/modules/).
 
 [modules]
 load = [
@@ -26,18 +28,23 @@ load = [
   "server",    # Core IRC server support
   "ctcp",      # CTCP functionality
   "irc",       # Basic IRC functionality
-  # "transfer",  # DCC SEND/GET and userfile transfer
-  # "share",     # Userfile sharing between botnets
-  # "compress",  # Compress userfiles during transfer (requires zlib)
-  # "filesys",   # Built-in file server
+  # "transfer",   # DCC SEND/GET and userfile transfer
+  # "share",      # Userfile sharing between botnets
+  # "compress",   # Pure-Zig gzip compression for userfiles/files
+  # "filesys",    # Built-in file server
   "notes",     # Store notes for offline users
   "console",   # Persist console settings across restarts
-  # "seen",      # Basic !seen command
-  # "assoc",     # Party-line channel naming
-#  "uptime",  # not in this build
-  # "ident",     # Ident daemon support
-  # "twitch",    # Twitch gaming service support
-  "webui",      # Browser-based administration UI (requires TLS)
+  # "seen",       # Basic !seen command
+  # "assoc",      # Party-line channel naming
+  # "uptime",     # Uptime stat reporter
+  # "ident",      # Ident daemon support
+  # "msgcounter", # Per-channel message counter
+  # "dns",        # Async DNS / DoT resolver
+  # "twitch",     # Twitch IRC support
+  # "wire",       # Partyline wire encryption
+  # "woobie",     # Sample Zig built-in module (use "woobie.so" for compiled C module)
+  # "python",     # Embedded CPython 3.14 scripting (-Denable-python=true)
+  # "webui",      # Browser-based administration UI
 ]
 
 # ---------------------------------------------------------------------------
@@ -67,8 +74,8 @@ network  = "I.didn't.edit.my.config.file.net"
 # Comma-separated list of bot owner handles.
 # On first run, if no user file exists, the bot creates it automatically with
 # these handles as owners — no -m flag needed.
-# Uncomment and edit this — it is required!
-owner = "kain"
+# Change this to your bot owner handle before connecting.
+owner = "YourNick"
 
 # Separate botnet nick (default: same as nick).
 # botnet_nick = "LlamaBot"
@@ -144,21 +151,22 @@ list = ["#egghelp"]
 # ---------------------------------------------------------------------------
 
 [paths]
-mod_path  = "builddir/src/"
+# Built C-ABI compatibility modules (.so) live here:
+mod_path      = "zig/zig-out/modules"
+# Storage backend: "wal_kv" (crash-safe CRC32 WAL KV) or "flat_file" (#4v: text files).
+store_backend = "flat_file"
+# wal_path    = "LamestBot.wal"
+
 # User and channel data files.
-userfile  = "LamestBot.user"
-chanfile  = "LamestBot.chan"
+userfile      = "LamestBot.user"
+chanfile      = "LamestBot.chan"
 
 # Notes file (used by the notes module).
-notefile  = "LamestBot.notes"
+notefile      = "LamestBot.notes"
 
-# Directory containing help files.
-help_path = "help/"
-
-# Directory for temporary files (unused variable — omit unless a module needs it).
-# temp = "/tmp"
-
-# Directory containing compiled module (.so / .dll) files.
+# Help and text banner directories.
+help_path     = "help/"
+text_path     = "text/"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -219,18 +227,32 @@ require_p = 0
 # ---------------------------------------------------------------------------
 
 [webui]
-webui-token = "807938b295a4286a83fa8f5c4501e44ade259ee17435d9c1"
+enabled  = false
+listen   = "127.0.0.1"
+port     = 8443
+tls      = false
+user     = "admin"
+# password = "change-me"
 
 [ssl]
-ssl_certificate = "eggdrop.crt"
-ssl_privatekey  = "eggdrop.key"
+ssl_protocols = "TLSv1.2 TLSv1.3"
+# ssl_certificate = "eggdrop.crt"
+# ssl_privatekey  = "eggdrop.key"
+# ssl_verify_server = 1
+
+[scripts]
+load = [
+  "scripts/alltools.tcl",
+  "scripts/action.fix.tcl",
+  "scripts/dccwhois.tcl",
+]
 
 [tcl]
 commands = [
   # Disable the 'simul' partyline command (security best practice).
   "unbind dcc n simul *dcc:simul",
-  # Start WebUI listener on port 8443
-  "listen +8443 webui",
+  # Start a DCC/telnet listener on port 3333:
+  # "listen 3333 all",
 ]
 
 # Multi-line Tcl — uncomment to add procs, binds, etc.:

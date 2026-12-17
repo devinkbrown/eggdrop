@@ -1,0 +1,935 @@
+// SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! ArmorTLS non-blocking stream & context layer over `socket.zig`, replacing
+//! `opssl` and `src/tls.c` + `opssl_backend.c` with 100% pure Zig.
+
+const std = @import("std");
+const socket = @import("socket.zig");
+const tls_client = @import("../crypto/tls_client.zig");
+const tls_server = @import("../crypto/tls_server.zig");
+const tls12_client = @import("../crypto/tls12_client.zig");
+const tls12_server = @import("../crypto/tls12_server.zig");
+const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
+const rsa_sign = @import("../crypto/rsa_sign.zig");
+const x509 = @import("../crypto/x509.zig");
+const pem = @import("../proto/pem.zig");
+const ed25519_pkcs8 = @import("../proto/ed25519_pkcs8.zig");
+const ec_pkcs = @import("../proto/ec_pkcs.zig");
+const rsa_pkcs = @import("../proto/rsa_pkcs.zig");
+const certfp = @import("../proto/certfp.zig");
+const platform = @import("../substrate/platform.zig");
+
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const ProtocolVersion = enum {
+    tls13_only,
+    tls12_only,
+    tls12_and_tls13,
+};
+
+pub const VerifyMode = enum {
+    none,
+    verify_peer,
+    certfp_pin,
+};
+
+pub const SigningKeyOwned = union(enum) {
+    ed25519: Ed25519.KeyPair,
+    ecdsa_p256: ecdsa_p256.KeyPair,
+    rsa: rsa_pkcs.OwnedPrivateKey,
+
+    pub fn deinit(self: *SigningKeyOwned, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .ed25519 => |*kp| std.crypto.secureZero(u8, &kp.secret_key.bytes),
+            .ecdsa_p256 => |*kp| ecdsa_p256.wipeKeyPair(kp),
+            .rsa => |*rk| rk.deinit(allocator),
+        }
+    }
+};
+
+/// Parse all PEM blocks with `label` from `pem_text`, returning owned DER slices.
+pub fn decodePemChain(allocator: std.mem.Allocator, pem_text: []const u8, label: []const u8) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |item| allocator.free(item);
+        list.deinit(allocator);
+    }
+
+    var rest = pem_text;
+    const begin_marker = "-----BEGIN ";
+    while (std.mem.indexOf(u8, rest, begin_marker)) |start| {
+        const chunk = rest[start..];
+        const end_hdr = std.mem.indexOf(u8, chunk, "-----END ") orelse break;
+        const end_eol = std.mem.indexOfScalarPos(u8, chunk, end_hdr, '\n') orelse chunk.len;
+        const block = chunk[0..end_eol];
+
+        var tmp: [16384]u8 = undefined;
+        if (pem.decode(block, label, &tmp)) |der| {
+            try list.append(allocator, try allocator.dupe(u8, der));
+        } else |_| {}
+
+        rest = if (end_eol < chunk.len) chunk[end_eol..] else &.{};
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// Load a PEM private key (Ed25519 PKCS#8, ECDSA P-256 PKCS#8/SEC1, or RSA PKCS#1/PKCS#8).
+pub fn loadPrivateKeyPem(allocator: std.mem.Allocator, pem_text: []const u8) !SigningKeyOwned {
+    var der_buf: [16384]u8 = undefined;
+    defer std.crypto.secureZero(u8, &der_buf);
+
+    const decoded = pem.decodeFirst(pem_text, &der_buf) catch return error.InvalidPrivateKeyPem;
+    const der = decoded.der;
+
+    if (ed25519_pkcs8.parse(der)) |seed| {
+        var seed_copy = seed;
+        defer std.crypto.secureZero(u8, &seed_copy);
+        const kp = Ed25519.KeyPair.generateDeterministic(seed_copy) catch return error.InvalidPrivateKey;
+        return .{ .ed25519 = kp };
+    } else |_| {}
+
+    if (ec_pkcs.parseScalar(der)) |scalar| {
+        var scalar_copy = scalar;
+        defer std.crypto.secureZero(u8, &scalar_copy);
+        const sk = ecdsa_p256.SecretKey.fromBytes(scalar_copy) catch return error.InvalidPrivateKey;
+        const kp = ecdsa_p256.keyPairFromSecretKey(sk) catch return error.InvalidPrivateKey;
+        return .{ .ecdsa_p256 = kp };
+    } else |_| {}
+
+    if (rsa_pkcs.parse(allocator, der)) |owned_rsa| {
+        return .{ .rsa = owned_rsa };
+    } else |_| {}
+
+    return error.UnsupportedPrivateKey;
+}
+
+/// Format certificate fingerprint as uppercase colon-separated hex (`XX:XX:...`)
+/// matching `src/tls.c:ssl_getfp`.
+pub fn formatCertFpColonHex(der: []const u8, comptime alg: enum { sha1, sha256 }, out: []u8) ![]const u8 {
+    var digest_buf: [32]u8 = undefined;
+    const digest: []const u8 = switch (alg) {
+        .sha1 => blk: {
+            std.crypto.hash.Sha1.hash(der, digest_buf[0..20], .{});
+            break :blk digest_buf[0..20];
+        },
+        .sha256 => blk: {
+            std.crypto.hash.sha2.Sha256.hash(der, digest_buf[0..32], .{});
+            break :blk digest_buf[0..32];
+        },
+    };
+
+    const hex_chars = "0123456789ABCDEF";
+    const needed = digest.len * 3 - 1;
+    if (out.len < needed) return error.NoSpaceLeft;
+    var pos: usize = 0;
+    for (digest, 0..) |b, i| {
+        if (i > 0) {
+            out[pos] = ':';
+            pos += 1;
+        }
+        out[pos] = hex_chars[(b >> 4) & 0xf];
+        out[pos + 1] = hex_chars[b & 0xf];
+        pos += 2;
+    }
+    return out[0..pos];
+}
+
+pub fn isCertExpired(der: []const u8, now_unix: i64) !bool {
+    const cert = try x509.parse(der);
+    return now_unix < cert.not_before.epoch_seconds or now_unix > cert.not_after.epoch_seconds;
+}
+
+/// Global Eggdrop TLS context (mirrors `src/tls.c:ssl_ctx` shared across
+/// IRC server, botnet, DCC, DoT, and WebUI HTTPS with per-connection policy).
+pub const TlsContext = struct {
+    allocator: std.mem.Allocator,
+    cert_chain: [][]u8 = &.{},
+    signing_key: ?SigningKeyOwned = null,
+    trust_anchors: [][]u8 = &.{},
+    protocols: ProtocolVersion = .tls12_and_tls13,
+    verify_mode: VerifyMode = .none,
+    max_depth: u8 = 9,
+    alpn_protocols: []const []const u8 = &.{},
+
+    pub fn init(allocator: std.mem.Allocator) TlsContext {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *TlsContext) void {
+        self.clearCertsAndKey();
+        self.clearTrustAnchors();
+    }
+
+    pub fn clearCertsAndKey(self: *TlsContext) void {
+        for (self.cert_chain) |c| self.allocator.free(c);
+        if (self.cert_chain.len > 0) self.allocator.free(self.cert_chain);
+        self.cert_chain = &.{};
+        if (self.signing_key) |*sk| sk.deinit(self.allocator);
+        self.signing_key = null;
+    }
+
+    pub fn clearTrustAnchors(self: *TlsContext) void {
+        for (self.trust_anchors) |a| self.allocator.free(a);
+        if (self.trust_anchors.len > 0) self.allocator.free(self.trust_anchors);
+        self.trust_anchors = &.{};
+    }
+
+    /// Reinitialize context (needed by WebUI HTTPS before handshake, `src/dcc.c:1377`).
+    pub fn reset(self: *TlsContext) void {
+        self.deinit();
+        self.* = .{
+            .allocator = self.allocator,
+            .protocols = self.protocols,
+            .verify_mode = self.verify_mode,
+            .max_depth = self.max_depth,
+            .alpn_protocols = self.alpn_protocols,
+        };
+    }
+
+    pub fn loadCertAndKeyFromMemory(self: *TlsContext, cert_pem: []const u8, key_pem: []const u8) !void {
+        const chain = try decodePemChain(self.allocator, cert_pem, "CERTIFICATE");
+        errdefer {
+            for (chain) |c| self.allocator.free(c);
+            self.allocator.free(chain);
+        }
+        if (chain.len == 0) return error.EmptyCertificateChain;
+        var sk = try loadPrivateKeyPem(self.allocator, key_pem);
+        errdefer sk.deinit(self.allocator);
+
+        self.clearCertsAndKey();
+        self.cert_chain = chain;
+        self.signing_key = sk;
+    }
+
+    fn readPathAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+        const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        defer socket.closeFd(fd);
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = try std.posix.read(fd, &tmp);
+            if (n == 0) break;
+            if (buf.items.len + n > max_bytes) return error.FileTooBig;
+            try buf.appendSlice(allocator, tmp[0..n]);
+        }
+        return buf.toOwnedSlice(allocator);
+    }
+
+    pub fn loadCertAndKeyFiles(self: *TlsContext, cert_path: []const u8, key_path: []const u8) !void {
+        const cert_pem = try readPathAlloc(self.allocator, cert_path, 4 * 1024 * 1024);
+        defer self.allocator.free(cert_pem);
+        const key_pem = try readPathAlloc(self.allocator, key_path, 1024 * 1024);
+        defer {
+            std.crypto.secureZero(u8, key_pem);
+            self.allocator.free(key_pem);
+        }
+        try self.loadCertAndKeyFromMemory(cert_pem, key_pem);
+    }
+
+    pub fn loadCaBundleFromMemory(self: *TlsContext, ca_pem: []const u8) !void {
+        const anchors = try decodePemChain(self.allocator, ca_pem, "CERTIFICATE");
+        self.clearTrustAnchors();
+        self.trust_anchors = anchors;
+    }
+
+    pub fn loadCaFile(self: *TlsContext, ca_path: []const u8) !void {
+        const ca_pem = try readPathAlloc(self.allocator, ca_path, 16 * 1024 * 1024);
+        defer self.allocator.free(ca_pem);
+        try self.loadCaBundleFromMemory(ca_pem);
+    }
+
+    pub fn isOwnCertExpired(self: *const TlsContext, now_unix: i64) !bool {
+        if (self.cert_chain.len == 0) return false;
+        return isCertExpired(self.cert_chain[0], now_unix);
+    }
+
+    pub fn serverConfig13(self: *const TlsContext, request_client_cert: bool) !tls_server.Config {
+        if (self.cert_chain.len == 0 or self.signing_key == null) return error.NoCertificateConfigured;
+        var cfg = tls_server.Config{
+            .cert_chain = self.cert_chain,
+            .alpn_protocols = self.alpn_protocols,
+            .request_client_cert = request_client_cert,
+        };
+        switch (self.signing_key.?) {
+            .ed25519 => |kp| cfg.signing_key = kp,
+            .ecdsa_p256 => |kp| cfg.ecdsa_p256_signing_key = kp,
+            .rsa => |rk| cfg.rsa_signing_key = rk.key,
+        }
+        return cfg;
+    }
+
+    pub fn serverConfig12(self: *const TlsContext, request_client_cert: bool) !tls12_server.Config {
+        if (self.cert_chain.len == 0 or self.signing_key == null) return error.NoCertificateConfigured;
+        var cfg = tls12_server.Config{
+            .cert_chain = self.cert_chain,
+            .alpn_protocols = self.alpn_protocols,
+            .request_client_cert = request_client_cert,
+        };
+        switch (self.signing_key.?) {
+            .ecdsa_p256 => |kp| cfg.ecdsa_p256_signing_key = kp,
+            .rsa => |rk| cfg.rsa_signing_key = rk.key,
+            .ed25519 => return error.Tls12RequiresEcdsaOrRsaKey,
+        }
+        return cfg;
+    }
+};
+
+pub const HandshakeStatus = union(enum) {
+    established,
+    in_progress: struct {
+        want_read: bool,
+        want_write: bool,
+    },
+};
+
+pub const ReadResult = union(enum) {
+    data: usize,
+    would_block,
+    eof,
+};
+
+pub const ClientConnectOptions = struct {
+    server_name: []const u8,
+    verify_mode: ?VerifyMode = null,
+    expected_certfp_sha256: ?[]const u8 = null,
+    force_version: ?ProtocolVersion = null,
+    now_unix_seconds: ?i64 = null,
+    alpn_protocols: []const []const u8 = &.{},
+    grease: bool = false,
+};
+
+pub const ServerAcceptOptions = struct {
+    force_version: ?ProtocolVersion = null,
+    request_client_cert: bool = false,
+};
+
+pub const TlsStream = struct {
+    const Engine = union(enum) {
+        tls13_client: tls_client.Client,
+        tls13_server: tls_server.Server,
+        tls12_client: tls12_client.Client,
+        tls12_server: tls12_server.Server,
+    };
+
+    allocator: std.mem.Allocator,
+    engine: Engine,
+    rx_wire_buf: std.ArrayList(u8) = .empty,
+    rx_plain_buf: std.ArrayList(u8) = .empty,
+    tx_queue: socket.WriteQueue,
+    expected_certfp: ?[]u8 = null,
+    certfp_checked: bool = false,
+    peer_eof: bool = false,
+
+    pub fn initClient(allocator: std.mem.Allocator, ctx: *const TlsContext, opts: ClientConnectOptions) !TlsStream {
+        const ver = opts.force_version orelse ctx.protocols;
+        const vmode = opts.verify_mode orelse ctx.verify_mode;
+        const now_s = opts.now_unix_seconds orelse @divTrunc(platform.realtimeMillis(), 1000);
+        const alpn = if (opts.alpn_protocols.len > 0) opts.alpn_protocols else ctx.alpn_protocols;
+
+        var stream = TlsStream{
+            .allocator = allocator,
+            .engine = undefined,
+            .tx_queue = socket.WriteQueue.init(allocator, 512 * 1024),
+        };
+        errdefer stream.tx_queue.deinit();
+
+        if (opts.expected_certfp_sha256) |fp| {
+            stream.expected_certfp = try allocator.dupe(u8, fp);
+        }
+        errdefer if (stream.expected_certfp) |fp| allocator.free(fp);
+
+        switch (ver) {
+            .tls12_only => {
+                var c = try tls12_client.Client.init(allocator, .{
+                    .server_name = opts.server_name,
+                    .trust_anchors = ctx.trust_anchors,
+                    .alpn_protocols = alpn,
+                    .now_unix_seconds = now_s,
+                });
+                errdefer c.deinit();
+                if (vmode == .none or (vmode == .certfp_pin and ctx.trust_anchors.len == 0)) {
+                    c.disableServerCertVerification();
+                }
+                const ch = try c.start();
+                defer allocator.free(ch);
+                try stream.tx_queue.enqueue(ch);
+                stream.engine = .{ .tls12_client = c };
+            },
+            .tls13_only, .tls12_and_tls13 => {
+                var c = try tls_client.Client.init(allocator, .{
+                    .server_name = opts.server_name,
+                    .trust_anchors = ctx.trust_anchors,
+                    .alpn_protocols = alpn,
+                    .now_unix_seconds = now_s,
+                    .grease = opts.grease,
+                });
+                errdefer c.deinit();
+                if (vmode == .none or (vmode == .certfp_pin and ctx.trust_anchors.len == 0)) {
+                    c.disableServerCertVerification();
+                }
+                const ch = try c.start();
+                defer allocator.free(ch);
+                try stream.tx_queue.enqueue(ch);
+                stream.engine = .{ .tls13_client = c };
+            },
+        }
+        return stream;
+    }
+
+    pub fn initServer(allocator: std.mem.Allocator, ctx: *const TlsContext, opts: ServerAcceptOptions) !TlsStream {
+        const ver = opts.force_version orelse ctx.protocols;
+        var stream = TlsStream{
+            .allocator = allocator,
+            .engine = undefined,
+            .tx_queue = socket.WriteQueue.init(allocator, 512 * 1024),
+        };
+        errdefer stream.tx_queue.deinit();
+
+        switch (ver) {
+            .tls12_only => {
+                const cfg = try ctx.serverConfig12(opts.request_client_cert);
+                stream.engine = .{ .tls12_server = try tls12_server.Server.init(allocator, cfg) };
+            },
+            .tls13_only, .tls12_and_tls13 => {
+                const cfg = try ctx.serverConfig13(opts.request_client_cert);
+                stream.engine = .{ .tls13_server = try tls_server.Server.init(allocator, cfg) };
+            },
+        }
+        return stream;
+    }
+
+    pub fn deinit(self: *TlsStream) void {
+        switch (self.engine) {
+            .tls13_client => |*c| c.deinit(),
+            .tls13_server => |*s| s.deinit(),
+            .tls12_client => |*c| c.deinit(),
+            .tls12_server => |*s| s.deinit(),
+        }
+        self.rx_wire_buf.deinit(self.allocator);
+        self.rx_plain_buf.deinit(self.allocator);
+        self.tx_queue.deinit();
+        if (self.expected_certfp) |fp| self.allocator.free(fp);
+    }
+
+    pub fn handshakeDone(self: *const TlsStream) bool {
+        return switch (self.engine) {
+            .tls13_client => |*c| c.handshakeDone(),
+            .tls13_server => |*s| s.handshakeDone(),
+            .tls12_client => |*c| c.handshakeDone(),
+            .tls12_server => |*s| s.handshakeDone(),
+        };
+    }
+
+    pub fn hasPendingWrite(self: *const TlsStream) bool {
+        return !self.tx_queue.isEmpty();
+    }
+
+    pub fn flush(self: *TlsStream, fd: std.posix.fd_t) !usize {
+        return self.tx_queue.flush(fd);
+    }
+
+    fn nextWireRecordLen(buf: []const u8) ?usize {
+        if (buf.len < 5) return null;
+        const payload_len: usize = std.mem.readInt(u16, buf[3..5], .big);
+        const total = 5 + payload_len;
+        if (buf.len < total) return null;
+        return total;
+    }
+
+    fn consumeWirePrefix(self: *TlsStream, n: usize) void {
+        const rem = self.rx_wire_buf.items.len - n;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, self.rx_wire_buf.items[0..rem], self.rx_wire_buf.items[n..]);
+        }
+        self.rx_wire_buf.shrinkRetainingCapacity(rem);
+    }
+
+    fn readSocketIntoWireBuf(self: *TlsStream, fd: std.posix.fd_t) !void {
+        var tmp: [8192]u8 = undefined;
+        while (true) {
+            const n_opt = try socket.readNonBlocking(fd, &tmp);
+            const n = n_opt orelse break;
+            if (n == 0) {
+                self.peer_eof = true;
+                break;
+            }
+            try self.rx_wire_buf.appendSlice(self.allocator, tmp[0..n]);
+            if (n < tmp.len) break;
+        }
+    }
+
+    pub fn stepHandshake(self: *TlsStream, fd: std.posix.fd_t) !HandshakeStatus {
+        _ = try self.flush(fd);
+
+        if (!self.handshakeDone()) {
+            try self.readSocketIntoWireBuf(fd);
+            while (!self.handshakeDone()) {
+                const rec_len = nextWireRecordLen(self.rx_wire_buf.items) orelse break;
+                const rec = try self.allocator.dupe(u8, self.rx_wire_buf.items[0..rec_len]);
+                defer self.allocator.free(rec);
+                self.consumeWirePrefix(rec_len);
+
+                switch (self.engine) {
+                    .tls13_client => |*c| {
+                        switch (try c.feed(rec)) {
+                            .need_more => {},
+                            .bytes_to_send => |bytes| {
+                                defer self.allocator.free(bytes);
+                                try self.tx_queue.enqueue(bytes);
+                            },
+                        }
+                    },
+                    .tls13_server => |*s| {
+                        switch (try s.feed(rec)) {
+                            .need_more => {},
+                            .bytes_to_send => |bytes| {
+                                defer self.allocator.free(bytes);
+                                try self.tx_queue.enqueue(bytes);
+                            },
+                        }
+                    },
+                    .tls12_client => |*c| {
+                        switch (try c.feed(rec)) {
+                            .need_more => {},
+                            .bytes_to_send => |bytes| {
+                                defer self.allocator.free(bytes);
+                                try self.tx_queue.enqueue(bytes);
+                            },
+                        }
+                    },
+                    .tls12_server => |*s| {
+                        switch (try s.feed(rec)) {
+                            .need_more => {},
+                            .bytes_to_send => |bytes| {
+                                defer self.allocator.free(bytes);
+                                try self.tx_queue.enqueue(bytes);
+                            },
+                        }
+                    },
+                }
+                _ = try self.flush(fd);
+            }
+        }
+
+        if (self.handshakeDone()) {
+            if (!self.certfp_checked) {
+                self.certfp_checked = true;
+                if (self.expected_certfp) |expected| {
+                    var got_buf: [128]u8 = undefined;
+                    const got = self.peerCertFpSha256(&got_buf) orelse return error.CertFpMismatch;
+                    if (!std.ascii.eqlIgnoreCase(got, expected)) return error.CertFpMismatch;
+                }
+            }
+            if (!self.tx_queue.isEmpty()) {
+                return .{ .in_progress = .{ .want_read = false, .want_write = true } };
+            }
+            return .established;
+        }
+
+        if (self.peer_eof) return error.UnexpectedEof;
+        return .{ .in_progress = .{
+            .want_read = nextWireRecordLen(self.rx_wire_buf.items) == null,
+            .want_write = !self.tx_queue.isEmpty(),
+        } };
+    }
+
+    pub fn writePlaintext(self: *TlsStream, fd: std.posix.fd_t, data: []const u8) !usize {
+        if (!self.handshakeDone()) return error.BadState;
+        if (data.len > 0) {
+            const wire = switch (self.engine) {
+                .tls13_client => |*c| try c.encrypt(data),
+                .tls13_server => |*s| try s.encrypt(data),
+                .tls12_client => |*c| try c.encrypt(data),
+                .tls12_server => |*s| try s.encrypt(data),
+            };
+            defer self.allocator.free(wire);
+            try self.tx_queue.enqueue(wire);
+        }
+        _ = try self.flush(fd);
+        return data.len;
+    }
+
+    pub fn readPlaintext(self: *TlsStream, fd: std.posix.fd_t, out: []u8) !ReadResult {
+        if (!self.handshakeDone()) return error.BadState;
+
+        if (self.rx_plain_buf.items.len == 0) {
+            try self.readSocketIntoWireBuf(fd);
+            while (nextWireRecordLen(self.rx_wire_buf.items)) |rec_len| {
+                const rec = try self.allocator.dupe(u8, self.rx_wire_buf.items[0..rec_len]);
+                defer self.allocator.free(rec);
+                self.consumeWirePrefix(rec_len);
+
+                switch (self.engine) {
+                    .tls13_client => |*c| {
+                        const res = c.decryptApp(rec) catch |err| switch (err) {
+                            error.EndOfStream => return .eof,
+                            else => return err,
+                        };
+                        switch (res) {
+                            .application_data => |plain| {
+                                defer self.allocator.free(plain);
+                                try self.rx_plain_buf.appendSlice(self.allocator, plain);
+                            },
+                            .control => {},
+                        }
+                    },
+                    .tls13_server => |*s| {
+                        const plain = s.decrypt(rec) catch |err| switch (err) {
+                            error.TlsAlert => {
+                                if (s.peer_alert) |al| {
+                                    if (al.description == .close_notify) return .eof;
+                                }
+                                return err;
+                            },
+                            else => return err,
+                        };
+                        defer self.allocator.free(plain);
+                        if (try s.takePendingSend()) |ku_reply| {
+                            defer self.allocator.free(ku_reply);
+                            try self.tx_queue.enqueue(ku_reply);
+                            _ = try self.flush(fd);
+                        }
+                        if (plain.len > 0) try self.rx_plain_buf.appendSlice(self.allocator, plain);
+                    },
+                    .tls12_client => |*c| {
+                        const plain = c.decrypt(rec) catch |err| switch (err) {
+                            error.EndOfStream => return .eof,
+                            else => return err,
+                        };
+                        defer self.allocator.free(plain);
+                        if (plain.len > 0) try self.rx_plain_buf.appendSlice(self.allocator, plain);
+                    },
+                    .tls12_server => |*s| {
+                        const plain = s.decrypt(rec) catch |err| switch (err) {
+                            error.TlsAlert => {
+                                if (s.peer_alert) |al| {
+                                    if (al.description == .close_notify) return .eof;
+                                }
+                                return err;
+                            },
+                            else => return err,
+                        };
+                        defer self.allocator.free(plain);
+                        if (plain.len > 0) try self.rx_plain_buf.appendSlice(self.allocator, plain);
+                    },
+                }
+
+                if (self.rx_plain_buf.items.len > 0) break;
+            }
+        }
+
+        if (self.rx_plain_buf.items.len > 0) {
+            const n = @min(out.len, self.rx_plain_buf.items.len);
+            @memcpy(out[0..n], self.rx_plain_buf.items[0..n]);
+            const rem = self.rx_plain_buf.items.len - n;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, self.rx_plain_buf.items[0..rem], self.rx_plain_buf.items[n..]);
+            }
+            self.rx_plain_buf.shrinkRetainingCapacity(rem);
+            return .{ .data = n };
+        }
+
+        if (self.peer_eof) return .eof;
+        return .would_block;
+    }
+
+    pub fn closeNotify(self: *TlsStream, fd: std.posix.fd_t) !void {
+        if (!self.handshakeDone()) return;
+        const alert_rec = switch (self.engine) {
+            .tls13_client => |*c| try c.closeNotify(),
+            .tls13_server => |*s| try s.closeNotify(),
+            .tls12_client => |*c| try c.closeNotify(),
+            .tls12_server => |*s| try s.closeNotify(),
+        };
+        defer self.allocator.free(alert_rec);
+        try self.tx_queue.enqueue(alert_rec);
+        _ = try self.flush(fd);
+    }
+
+    pub fn peerCertDer(self: *const TlsStream) ?[]const u8 {
+        return switch (self.engine) {
+            .tls13_client => |*c| c.serverCertDer(),
+            .tls13_server => |*s| s.clientCertDer(),
+            .tls12_client => |*c| c.serverCertDer(),
+            .tls12_server => |*s| s.clientCertDer(),
+        };
+    }
+
+    pub fn peerCertFpSha256(self: *const TlsStream, buf: []u8) ?[]const u8 {
+        const der = self.peerCertDer() orelse return null;
+        return formatCertFpColonHex(der, .sha256, buf) catch null;
+    }
+
+    pub fn peerCertFpSha1(self: *const TlsStream, buf: []u8) ?[]const u8 {
+        const der = self.peerCertDer() orelse return null;
+        return formatCertFpColonHex(der, .sha1, buf) catch null;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Live Loopback Reactor + Socket + ArmorTLS Integration Tests
+// ---------------------------------------------------------------------------
+
+const reactor_mod = @import("reactor.zig");
+const cidr = @import("../core/cidr.zig");
+const x509_selfsign = @import("../proto/x509_selfsign.zig");
+
+fn driveLoopbackTls(
+    client_stream: *TlsStream,
+    client_fd: std.posix.fd_t,
+    server_stream: *TlsStream,
+    server_fd: std.posix.fd_t,
+) !void {
+    var r = try reactor_mod.Reactor.init(std.testing.allocator, 16);
+    defer r.deinit();
+
+    var evs: [8]reactor_mod.Event = undefined;
+    for (0..64) |_| {
+        const cs = try client_stream.stepHandshake(client_fd);
+        const ss = try server_stream.stepHandshake(server_fd);
+        if (cs == .established and ss == .established) return;
+
+        r.unregister(client_fd);
+        r.unregister(server_fd);
+        if (cs == .in_progress) {
+            try r.register(client_fd, 1, .{
+                .readable = cs.in_progress.want_read,
+                .writable = cs.in_progress.want_write,
+            });
+        }
+        if (ss == .in_progress) {
+            try r.register(server_fd, 2, .{
+                .readable = ss.in_progress.want_read,
+                .writable = ss.in_progress.want_write,
+            });
+        }
+        _ = try r.poll(&evs, 50);
+    }
+    return error.HandshakeTimeout;
+}
+
+test "Live loopback TLS 1.3 handshake, app data, certfp, and close_notify over Reactor" {
+    const a = std.testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "irc.test.local",
+        .dns_names = &.{"irc.test.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x01, 0x02 },
+        .key_pair = kp,
+        .is_ca = true,
+    });
+    var cert_pem_buf: [2048]u8 = undefined;
+    const cert_pem = try pem.encode(&cert_pem_buf, "CERTIFICATE", cert_der);
+
+    var sk_der_buf: [64]u8 = undefined;
+    const sk_der = try ed25519_pkcs8.encode(&sk_der_buf, kp.secret_key.seed());
+    var key_pem_buf: [256]u8 = undefined;
+    const key_pem = try pem.encode(&key_pem_buf, "PRIVATE KEY", sk_der);
+
+    var srv_ctx = TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(cert_pem, key_pem);
+
+    var cli_ctx = TlsContext.init(a);
+    defer cli_ctx.deinit();
+    try cli_ctx.loadCaBundleFromMemory(cert_pem);
+
+    var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+    defer listener.deinit();
+
+    const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+    defer socket.closeFd(conn.fd);
+
+    var srv_fd: std.posix.fd_t = -1;
+    for (0..50) |_| {
+        if (try listener.accept()) |acc| {
+            srv_fd = acc.fd;
+            break;
+        }
+        socket.sleepMs(1);
+    }
+    try std.testing.expect(srv_fd >= 0);
+    defer socket.closeFd(srv_fd);
+
+    var expected_fp_buf: [128]u8 = undefined;
+    const expected_fp = try formatCertFpColonHex(cert_der, .sha256, &expected_fp_buf);
+
+    var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls13_only });
+    defer srv_tls.deinit();
+
+    var cli_tls = try TlsStream.initClient(a, &cli_ctx, .{
+        .server_name = "irc.test.local",
+        .verify_mode = .verify_peer,
+        .expected_certfp_sha256 = expected_fp,
+        .force_version = .tls13_only,
+        .now_unix_seconds = 1_750_000_000,
+    });
+    defer cli_tls.deinit();
+
+    try driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+
+    // Bidirectional app data
+    _ = try cli_tls.writePlaintext(conn.fd, "NICK Zigdrop\r\n");
+    var rbuf: [128]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..20) |_| {
+        switch (try srv_tls.readPlaintext(srv_fd, &rbuf)) {
+            .data => |n| {
+                got_len = n;
+                break;
+            },
+            .would_block => socket.sleepMs(1),
+            .eof => return error.UnexpectedEof,
+        }
+    }
+    try std.testing.expectEqualStrings("NICK Zigdrop\r\n", rbuf[0..got_len]);
+
+    _ = try srv_tls.writePlaintext(srv_fd, ":srv 001 Zigdrop :Welcome\r\n");
+    for (0..20) |_| {
+        switch (try cli_tls.readPlaintext(conn.fd, &rbuf)) {
+            .data => |n| {
+                got_len = n;
+                break;
+            },
+            .would_block => socket.sleepMs(1),
+            .eof => return error.UnexpectedEof,
+        }
+    }
+    try std.testing.expectEqualStrings(":srv 001 Zigdrop :Welcome\r\n", rbuf[0..got_len]);
+
+    // Close notify -> clean .eof
+    try cli_tls.closeNotify(conn.fd);
+    var saw_eof = false;
+    for (0..20) |_| {
+        switch (try srv_tls.readPlaintext(srv_fd, &rbuf)) {
+            .eof => {
+                saw_eof = true;
+                break;
+            },
+            .would_block => socket.sleepMs(1),
+            .data => {},
+        }
+    }
+    try std.testing.expect(saw_eof);
+}
+
+test "Live loopback TLS 1.2 handshake and untrusted cert rejection" {
+    const a = std.testing.allocator;
+    const kp = try ecdsa_p256.generateDeterministic(@splat(0x21));
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try x509_selfsign.buildSelfSignedEcdsaP256(&cert_buf, .{
+        .common_name = "tls12.test.local",
+        .dns_names = &.{"tls12.test.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x05, 0x06 },
+        .key_pair = kp,
+        .is_ca = true,
+    });
+
+    var cert_pem_buf: [2048]u8 = undefined;
+    const cert_pem = try pem.encode(&cert_pem_buf, "CERTIFICATE", cert_der);
+
+    // PKCS#8 wrapping SEC1/raw scalar via ec_pkcs format? Use SEC1/PKCS8 or direct TlsContext!
+    // Build minimal SEC1 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING scalar[32] }
+    var sec1_der: [39]u8 = undefined;
+    sec1_der[0] = 0x30;
+    sec1_der[1] = 37;
+    sec1_der[2] = 0x02;
+    sec1_der[3] = 0x01;
+    sec1_der[4] = 0x01;
+    sec1_der[5] = 0x04;
+    sec1_der[6] = 32;
+    @memcpy(sec1_der[7..39], &kp.secret_key.bytes);
+    var key_pem_buf: [256]u8 = undefined;
+    const key_pem = try pem.encode(&key_pem_buf, "EC PRIVATE KEY", &sec1_der);
+
+    var srv_ctx = TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(cert_pem, key_pem);
+
+    var cli_ctx_trusted = TlsContext.init(a);
+    defer cli_ctx_trusted.deinit();
+    try cli_ctx_trusted.loadCaBundleFromMemory(cert_pem);
+
+    var cli_ctx_untrusted = TlsContext.init(a);
+    defer cli_ctx_untrusted.deinit();
+
+    // 1. Trusted TLS 1.2 loopback succeeds
+    {
+        var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer listener.deinit();
+        const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+        defer socket.closeFd(conn.fd);
+        var srv_fd: std.posix.fd_t = -1;
+        for (0..50) |_| {
+            if (try listener.accept()) |acc| {
+                srv_fd = acc.fd;
+                break;
+            }
+            socket.sleepMs(1);
+        }
+        defer socket.closeFd(srv_fd);
+
+        var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls12_only });
+        defer srv_tls.deinit();
+        var cli_tls = try TlsStream.initClient(a, &cli_ctx_trusted, .{
+            .server_name = "tls12.test.local",
+            .verify_mode = .verify_peer,
+            .force_version = .tls12_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        try driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+        _ = try cli_tls.writePlaintext(conn.fd, "TLS12-OK");
+        var rbuf: [32]u8 = undefined;
+        var got_len: usize = 0;
+        for (0..20) |_| {
+            switch (try srv_tls.readPlaintext(srv_fd, &rbuf)) {
+                .data => |n| {
+                    got_len = n;
+                    break;
+                },
+                .would_block => socket.sleepMs(1),
+                .eof => return error.UnexpectedEof,
+            }
+        }
+        try std.testing.expectEqualStrings("TLS12-OK", rbuf[0..got_len]);
+    }
+
+    // 2. Untrusted server cert fails closed when verify_peer is enabled without matching CA
+    {
+        var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer listener.deinit();
+        const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+        defer socket.closeFd(conn.fd);
+        var srv_fd: std.posix.fd_t = -1;
+        for (0..50) |_| {
+            if (try listener.accept()) |acc| {
+                srv_fd = acc.fd;
+                break;
+            }
+            socket.sleepMs(1);
+        }
+        defer socket.closeFd(srv_fd);
+
+        var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls13_only });
+        defer srv_tls.deinit();
+        var cli_tls = try TlsStream.initClient(a, &cli_ctx_untrusted, .{
+            .server_name = "tls12.test.local",
+            .verify_mode = .verify_peer,
+            .force_version = .tls13_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        const res = driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+        try std.testing.expect(std.meta.isError(res));
+    }
+}

@@ -1,18 +1,15 @@
-# Eggdrop TOML configuration file
-# This is the complete, fully-documented replacement for eggdrop.conf.
+# Zigdrop TOML configuration file
+# Complete, fully-documented modern configuration matching zigdrop (`doc/CONFIGURATION.md`).
 #
 # Run the bot:
-#   eggdrop eggdrop.toml          (start — user file created automatically on first run)
-#   eggdrop -t eggdrop.toml       (foreground / terminal mode)
+#   ./zig/zig-out/bin/zigdrop -n eggdrop.toml
 #
-# Quick start:
-#   eggdrop --setup mybot.toml    (interactive wizard — no editing needed)
+# Validate / Convert / Browser Setup:
+#   ./zig/zig-out/bin/zigdrop --check-config eggdrop.toml
+#   ./zig/zig-out/bin/zigdrop --convert-conf mybot.conf mybot.toml
+#   ./zig/zig-out/bin/zigdrop -w 8080 mybot.toml
 #
-# No chmod u+x required. This file is NOT executed as a shell script.
-# Tcl scripts are still loaded via [scripts] — see the bottom of this file.
-#
-# Full documentation: doc/settings/
-# Support           : https://www.eggheads.org  /  Libera #eggdrop
+# Full documentation: doc/CONFIGURATION.md
 
 # ────────────────────────────────────────────────────────────────────────────
 # MODULES
@@ -20,26 +17,34 @@
 # Module files live in the mod_path directory (see [paths]).
 # ────────────────────────────────────────────────────────────────────────────
 
+# Built-in modules (all 23 Eggdrop modules) are compiled directly in Zigdrop.
+# Custom third-party C `.so` modules load from `mod_path` (`"name.so"`).
+
 [modules]
 load = [
-  "pbkdf2",     # Generation-2 userfile encryption (recommended)
-  "blowfish",   # Legacy userfile encryption support
-  "channels",   # Channel tracking and management
-  "server",     # Core IRC server support
-  "ctcp",       # CTCP functionality
-  "irc",        # Basic IRC functionality
+  "pbkdf2",       # Generation-2 userfile encryption (recommended)
+  "blowfish",     # Legacy userfile encryption support
+  "channels",     # Channel tracking and management
+  "server",       # Core IRC server support
+  "ctcp",         # CTCP functionality
+  "irc",          # Basic IRC functionality
   # "transfer",   # DCC SEND/GET and userfile transfer
   # "share",      # Userfile sharing between botnets
-  # "compress",   # Compress userfiles during transfer (requires zlib)
+  # "compress",   # Pure-Zig gzip compression for userfiles/files
   # "filesys",    # Built-in file server
-  "notes",      # Store notes for offline users
-  "console",    # Persist console settings across restarts
+  "notes",        # Store notes for offline users
+  "console",      # Persist console settings across restarts
   # "seen",       # Basic !seen command
   # "assoc",      # Party-line channel naming
-  "uptime",     # Report uptime to https://www.eggheads.org/uptime/
+  "uptime",       # Report uptime
   # "ident",      # Ident daemon support
-  # "twitch",     # Twitch gaming service support
-  # "webui",      # Browser-based administration UI (requires TLS)
+  # "msgcounter", # Per-channel PRIVMSG counter
+  # "dns",        # Async DNS / DoT resolver
+  # "twitch",     # Twitch IRC support
+  # "wire",       # Partyline wire encryption
+  # "woobie",     # Sample Zig built-in module (or "woobie.so" for C-ABI module)
+  # "python",     # Embedded CPython 3.14 scripting (-Denable-python=true)
+  # "webui",      # Browser-based administration UI
 ]
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -313,13 +318,12 @@ chanfile  = "LamestBot.chan"
 # Unix permissions on the user file (octal string).
 userfile_perm = "0600"
 
-# Storage backend: "lmdb" (default, crash-safe) or "flat" (legacy text files).
-# LMDB provides atomic writes and instant crash recovery while maintaining full
-# compatibility with Tcl commands and share module transfers.
-store_backend = "lmdb"
+# Storage backend: "wal_kv" (default, crash-safe CRC32 WAL KV; "lmdb" accepted as alias)
+# or "flat_file" ("flat" legacy #4v: text files).
+store_backend = "wal_kv"
 
-# Path to the LMDB database file.  Defaults to "<botnetnick>.mdb" if empty.
-# store_path = ""
+# Path to the WAL KV database file. Defaults to "zigdrop.wal" if empty.
+# wal_path = "LamestBot.wal"
 
 # Help files directory.
 help_path = "help/"
@@ -336,8 +340,8 @@ telnet_banner = "text/banner"
 # Directory for temporary files. Historically "tempdir" — now unused by core.
 # temp = "/tmp"
 
-# Module directory (compiled .so / .dll files).
-mod_path = "modules/"
+# Module directory for custom compiled C-ABI `.so` modules (`zig build modules`).
+mod_path = "zig/zig-out/modules"
 
 # Notes file (used by the notes module).
 notefile = "LamestBot.notes"
@@ -382,22 +386,31 @@ connect_timeout = 15
 # dns_dot_servername = "cloudflare-dns.com"
 
 # ────────────────────────────────────────────────────────────────────────────
-# SSL / TLS SETTINGS
+# SSL / TLS SETTINGS (Pure-Zig ArmorTLS 1.2/1.3)
 # ────────────────────────────────────────────────────────────────────────────
 
 [ssl]
+ssl_protocols = "TLSv1.2 TLSv1.3"
 # ssl_privatekey = "eggdrop.key"
 # ssl_certificate = "eggdrop.crt"
 ssl_capath = "/etc/ssl/"
 # ssl_cafile = ""
 # ssl_ciphers = ""
 # ssl_dhparam = "dhparam.pem"
-# ssl_chain_depth = 9         # max certificate chain depth (Tcl: ssl-chain-depth)
+# ssl_verify_depth = 9
 # ssl_cert_auth = 0
 # ssl_verify_dcc = 0
 # ssl_verify_bots = 0
 # ssl_verify_clients = 0
-# ssl_verify_server = 0       # verify SSL for IRC server connections
+# ssl_verify_server = 0       # verify TLS certs for IRC server connections
+
+[webui]
+enabled  = false
+listen   = "127.0.0.1"
+port     = 8443
+tls      = false
+user     = "admin"
+# password = "change-me"
 
 # ────────────────────────────────────────────────────────────────────────────
 # SECURITY
@@ -1075,19 +1088,19 @@ commands = [
 # """
 
 # ────────────────────────────────────────────────────────────────────────────
-# TCL SCRIPTS
-# Tcl script files to load. Paths are relative to the eggdrop install dir.
+# SCRIPTING FILES (.tcl and .py auto-detected)
+# Evaluated by Zigdrop's Pure-Zig Tcl 8.6 interpreter (and CPython 3.14 for .py).
 # ────────────────────────────────────────────────────────────────────────────
 
 [scripts]
 load = [
-  "scripts/autoscripts.tcl",  # Autoscripts framework (see doc/AUTOSCRIPTS)
   "scripts/alltools.tcl",     # Useful utility functions
   "scripts/action.fix.tcl",   # Fix /me action display
   "scripts/dccwhois.tcl",     # Let users .whois themselves
   "scripts/userinfo.tcl",     # URL, email, ICQ info commands
+  # "scripts/eggheads/slowvoice.tcl",  # Official Eggheads autoscript collection
   # "scripts/compat.tcl",     # Backwards-compat shims (may break newer scripts)
-  # "scripts/myscript.tcl",   # Add your own scripts here
+  # "scripts/mybot.py",       # Python script (-Denable-python=true)
 ]
 
 # ────────────────────────────────────────────────────────────────────────────

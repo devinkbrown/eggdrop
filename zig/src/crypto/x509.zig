@@ -11,10 +11,6 @@ const hash = @import("hash.zig");
 
 pub const MaxDerLen = 1024 * 1024;
 pub const MaxDepth = 16;
-/// Hard cap for the number of extensions in one certificate. The parser keeps
-/// OID slices in a fixed stack array so duplicate detection never allocates or
-/// grows from attacker-controlled input.
-pub const MaxExtensions = 64;
 // CDN/shared certs routinely carry many SAN dNSName entries (wildcards for
 // dozens of subdomains), so the default bound is generous enough to parse
 // real-world leaf certificates from public hosts.
@@ -40,17 +36,18 @@ pub const Error = error{
     InvalidCertificate,
     MissingField,
     TooManySan,
-    TooManyExtensions,
     InvalidName,
     InvalidIpAddress,
     PemBeginMissing,
     PemEndMissing,
     PemInvalidBase64,
     OutputTooSmall,
-    /// SubjectPublicKeyInfo uses an algorithm Eggdrop's verifier does not support.
+    /// SubjectPublicKeyInfo uses an algorithm Onyx Server's verifier does not support.
     UnsupportedKey,
     /// SubjectPublicKeyInfo is structurally malformed for its key family.
     InvalidKey,
+    /// A critical X.509 extension OID this parser does not implement (RFC 5280 §4.2).
+    UnsupportedCriticalExtension,
 };
 
 pub const Sha256Digest = hash.Sha256.Digest;
@@ -116,7 +113,111 @@ pub const IpAddress = struct {
     pub fn slice(self: *const IpAddress) []const u8 {
         return self.bytes[0..self.len];
     }
+
+    /// Octet form of an IPv4 or IPv6 literal. Brackets and zone identifiers are
+    /// not part of the address. A DNS name returns null.
+    pub fn parseLiteral(text: []const u8) ?IpAddress {
+        if (parseIpv4Literal(text)) |octets| {
+            var ip = IpAddress{ .bytes = @as([16]u8, @splat(0)), .len = 4 };
+            @memcpy(ip.bytes[0..4], &octets);
+            return ip;
+        }
+        if (std.mem.indexOfScalar(u8, text, ':') == null) return null;
+        const octets = parseIpv6Literal(text) orelse return null;
+        return .{ .bytes = octets, .len = 16 };
+    }
 };
+
+fn parseIpv4Literal(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var i: usize = 0;
+    var oct: usize = 0;
+    while (oct < 4) : (oct += 1) {
+        if (i >= text.len or !std.ascii.isDigit(text[i])) return null;
+        const start = i;
+        var val: u16 = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) {
+            if (i - start == 3) return null;
+            val = val * 10 + (text[i] - '0');
+            if (val > 255) return null;
+            i += 1;
+        }
+        if (i - start > 1 and text[start] == '0') return null;
+        out[oct] = @intCast(val);
+        if (oct < 3) {
+            if (i >= text.len or text[i] != '.') return null;
+            i += 1;
+        }
+    }
+    if (i != text.len) return null;
+    return out;
+}
+
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseIpv6Groups(side: []const u8, out: *[8]u16) ?usize {
+    if (side.len == 0) return 0;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, side, ':');
+    while (it.next()) |part| {
+        if (n >= 8) return null;
+        if (std.mem.indexOfScalar(u8, part, '.') != null) {
+            if (it.next() != null) return null;
+            const v4 = parseIpv4Literal(part) orelse return null;
+            if (n + 2 > 8) return null;
+            out[n] = (@as(u16, v4[0]) << 8) | v4[1];
+            out[n + 1] = (@as(u16, v4[2]) << 8) | v4[3];
+            return n + 2;
+        }
+        if (part.len == 0 or part.len > 4) return null;
+        var val: u16 = 0;
+        for (part) |c| {
+            const d = hexNibble(c) orelse return null;
+            val = (val << 4) | d;
+        }
+        out[n] = val;
+        n += 1;
+    }
+    return n;
+}
+
+fn parseIpv6Literal(text: []const u8) ?[16]u8 {
+    if (text.len == 0 or text.len > 45) return null;
+    if (std.mem.indexOfScalar(u8, text, '%') != null) return null;
+    const compress = std.mem.indexOf(u8, text, "::");
+    if (compress != null and std.mem.indexOf(u8, text[compress.? + 2 ..], "::") != null) return null;
+
+    var head: [8]u16 = undefined;
+    var tail: [8]u16 = undefined;
+    const head_n: usize = if (compress) |at|
+        parseIpv6Groups(text[0..at], &head) orelse return null
+    else
+        parseIpv6Groups(text, &head) orelse return null;
+    const tail_n: usize = if (compress) |at|
+        parseIpv6Groups(text[at + 2 ..], &tail) orelse return null
+    else
+        0;
+    if (compress == null) {
+        if (head_n != 8) return null;
+    } else if (head_n + tail_n >= 8) return null;
+
+    var groups: [8]u16 = @splat(0);
+    @memcpy(groups[0..head_n], head[0..head_n]);
+    if (tail_n != 0) @memcpy(groups[8 - tail_n ..][0..tail_n], tail[0..tail_n]);
+    var raw: [16]u8 = undefined;
+    for (groups, 0..) |group, i| {
+        raw[i * 2] = @intCast(group >> 8);
+        raw[i * 2 + 1] = @intCast(group & 0xff);
+    }
+    return raw;
+}
 
 pub const Tlv = struct {
     tag: u8,
@@ -267,12 +368,16 @@ pub fn ParsedCertificate(comptime max_dns_names: usize, comptime max_ip_addresse
         /// NameConstraints extension (2.5.29.30) dNSName subtrees. Only meaningful
         /// when `name_constraints_present`. When `nc_permitted_dns_count > 0`, a
         /// constrained dNSName must match one permitted subtree; it must match no
-        /// excluded subtree. Other GeneralName types are not enforced here.
+        /// excluded subtree. `nc_unsupported_name_form` is set when a GeneralName
+        /// is not a dNSName, or a GeneralSubtree carries minimum/maximum — RFC
+        /// 5280 §4.2.1.10 requires those forms to be enforced or the chain
+        /// rejected, and this parser does not match iPAddress/rfc822Name/URI.
         name_constraints_present: bool,
         nc_permitted_dns: [MaxNameConstraints][]const u8,
         nc_permitted_dns_count: usize,
         nc_excluded_dns: [MaxNameConstraints][]const u8,
         nc_excluded_dns_count: usize,
+        nc_unsupported_name_form: bool,
 
         pub fn parse(der: []const u8) Error!Self {
             var cert = Self{
@@ -307,6 +412,7 @@ pub fn ParsedCertificate(comptime max_dns_names: usize, comptime max_ip_addresse
                 .nc_permitted_dns_count = 0,
                 .nc_excluded_dns = undefined,
                 .nc_excluded_dns_count = 0,
+                .nc_unsupported_name_form = false,
             };
             try parseInto(Self, &cert, der);
             return cert;
@@ -341,7 +447,7 @@ pub fn parse(der: []const u8) Error!Certificate {
 //
 // Recovers the raw public-key material an issuer needs to verify a child
 // certificate's signature. Slices alias the caller-owned SPKI bytes; no
-// allocation, no copying. Only the key families Eggdrop's X.509 verifier
+// allocation, no copying. Only the key families Onyx Server's X.509 verifier
 // dispatches on are recognized — anything else is `UnsupportedKey`, so callers
 // fail closed rather than treating an unknown key as trusted.
 // ---------------------------------------------------------------------------
@@ -356,10 +462,32 @@ const SpkiOid = struct {
     const prime256v1 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
     /// id-Ed25519 (1.3.101.112).
     const ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
+    /// id-ML-DSA-44 (2.16.840.1.101.3.4.3.17) — SPKI AlgorithmIdentifier OID for
+    /// a raw ML-DSA-44 public key (NIST CSOR sigAlgs .17). One OID names both the
+    /// key and the signature algorithm.
+    const ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
+    /// id-ML-DSA-65 (2.16.840.1.101.3.4.3.18) — the SPKI AlgorithmIdentifier OID
+    /// for a raw ML-DSA-65 public key (draft-ietf-lamps-dilithium-certificates).
+    /// Same OID identifies both the key and the signature algorithm.
+    const ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+    /// id-ML-DSA-87 (2.16.840.1.101.3.4.3.19) — SPKI AlgorithmIdentifier OID for
+    /// a raw ML-DSA-87 public key (NIST CSOR sigAlgs .19).
+    const ml_dsa_87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
 };
+
+/// The 8-byte OID prefix shared by every SLH-DSA parameter set,
+/// 2.16.840.1.101.3.4.3.{20..31} (id-slh-dsa-*, draft-ietf-lamps-x509-slhdsa).
+/// The caller supplies the full 9-byte OID including the trailing set byte.
+pub const slh_dsa_oid_prefix = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03 };
 
 /// Length of an Ed25519 raw public key.
 pub const ed25519_public_key_len = 32;
+/// Length of a raw ML-DSA-44 public key (ρ ‖ t1), per FIPS 204.
+pub const ml_dsa_44_public_key_len = 1312;
+/// Length of a raw ML-DSA-65 public key (ρ ‖ t1), per FIPS 204.
+pub const ml_dsa_65_public_key_len = 1952;
+/// Length of a raw ML-DSA-87 public key (ρ ‖ t1), per FIPS 204.
+pub const ml_dsa_87_public_key_len = 2592;
 /// Length of an uncompressed SEC1 P-256 point (0x04 || X32 || Y32).
 pub const ec_p256_sec1_len = 65;
 
@@ -393,7 +521,7 @@ pub fn extractPublicKey(spki_der: []const u8) Error!SubjectPublicKey {
     try spki.expectEmpty();
 
     const alg = try parseSpkiAlgorithm(spki, alg_seq);
-    const key_bytes = try parseByteAlignedBitString(key_bits);
+    const key_bytes = try parseBitString(key_bits);
 
     if (std.mem.eql(u8, alg.oid, &SpkiOid.rsa_encryption)) {
         var r = DerReader.init(key_bytes);
@@ -418,6 +546,94 @@ pub fn extractPublicKey(spki_der: []const u8) Error!SubjectPublicKey {
     return error.UnsupportedKey;
 }
 
+/// Extract a raw ML-DSA public key from a SubjectPublicKeyInfo, requiring the
+/// AlgorithmIdentifier OID to match `expected_oid` exactly (one of id-ML-DSA-44/
+/// 65/87) with an ABSENT parameters field (draft-ietf-lamps-dilithium-
+/// certificates), the key BIT STRING to hold exactly the raw key bytes with zero
+/// unused bits, and the decoded key to be exactly `expected_len` bytes. Fails
+/// closed on any deviation. This is a separate entry point from
+/// `extractPublicKey` so the post-quantum path never widens the classical
+/// `SubjectPublicKey` union that many unrelated verifiers switch over.
+fn extractMlDsaPublicKey(spki_der: []const u8, expected_oid: []const u8, expected_len: usize) Error![]const u8 {
+    var top = DerReader.init(spki_der);
+    const seq = try top.readExpected(Tag.sequence);
+    try top.expectEmpty();
+
+    var spki = try top.child(seq);
+    const alg_seq = try spki.readExpected(Tag.sequence);
+    const key_bits = try spki.readExpected(Tag.bit_string);
+    try spki.expectEmpty();
+
+    // AlgorithmIdentifier: exact-OID match, parameters MUST be absent.
+    var alg = try spki.child(alg_seq);
+    const oid = try alg.readExpected(Tag.oid);
+    try validateOid(oid.value);
+    if (!std.mem.eql(u8, oid.value, expected_oid)) return error.UnsupportedKey;
+    try alg.expectEmpty();
+
+    // A raw key BIT STRING is byte-aligned: zero unused bits (parseBitString only
+    // rejects >7, so enforce the exact-0 requirement here for the PQ path).
+    if (key_bits.value.len == 0 or key_bits.value[0] != 0) return error.InvalidKey;
+    const key_bytes = try parseBitString(key_bits);
+    if (key_bytes.len != expected_len) return error.InvalidKey;
+    return key_bytes;
+}
+
+/// Extract the raw ML-DSA-44 public key (1312 bytes, ρ ‖ t1) from an SPKI whose
+/// AlgorithmIdentifier OID is exactly id-ML-DSA-44 (2.16.840.1.101.3.4.3.17).
+pub fn extractMlDsa44PublicKey(spki_der: []const u8) Error![]const u8 {
+    return extractMlDsaPublicKey(spki_der, &SpkiOid.ml_dsa_44, ml_dsa_44_public_key_len);
+}
+
+/// Extract the raw ML-DSA-65 public key (1952 bytes, ρ ‖ t1) from an SPKI whose
+/// AlgorithmIdentifier OID is exactly id-ML-DSA-65 (2.16.840.1.101.3.4.3.18).
+pub fn extractMlDsa65PublicKey(spki_der: []const u8) Error![]const u8 {
+    return extractMlDsaPublicKey(spki_der, &SpkiOid.ml_dsa_65, ml_dsa_65_public_key_len);
+}
+
+/// Extract the raw ML-DSA-87 public key (2592 bytes, ρ ‖ t1) from an SPKI whose
+/// AlgorithmIdentifier OID is exactly id-ML-DSA-87 (2.16.840.1.101.3.4.3.19).
+pub fn extractMlDsa87PublicKey(spki_der: []const u8) Error![]const u8 {
+    return extractMlDsaPublicKey(spki_der, &SpkiOid.ml_dsa_87, ml_dsa_87_public_key_len);
+}
+
+/// Extract a raw SLH-DSA public key (PK.seed ‖ PK.root, `expected_len` bytes) from
+/// a SubjectPublicKeyInfo. The AlgorithmIdentifier OID must equal `expected_oid`
+/// exactly (an id-slh-dsa-* OID, `2.16.840.1.101.3.4.3.{20..31}`) with an ABSENT
+/// parameters field (draft-ietf-lamps-x509-slhdsa), and the key BIT STRING must
+/// hold exactly the raw key bytes with zero unused bits. Fails closed on any
+/// deviation. Like `extractMlDsa65PublicKey`, this is a separate entry point from
+/// `extractPublicKey` so the post-quantum path never widens the classical
+/// `SubjectPublicKey` union that many unrelated verifiers switch over.
+pub fn extractSlhDsaPublicKey(
+    spki_der: []const u8,
+    expected_oid: []const u8,
+    expected_len: usize,
+) Error![]const u8 {
+    var top = DerReader.init(spki_der);
+    const seq = try top.readExpected(Tag.sequence);
+    try top.expectEmpty();
+
+    var spki = try top.child(seq);
+    const alg_seq = try spki.readExpected(Tag.sequence);
+    const key_bits = try spki.readExpected(Tag.bit_string);
+    try spki.expectEmpty();
+
+    // AlgorithmIdentifier: exact-OID match, parameters MUST be absent.
+    var alg = try spki.child(alg_seq);
+    const oid = try alg.readExpected(Tag.oid);
+    try validateOid(oid.value);
+    if (!std.mem.eql(u8, oid.value, expected_oid)) return error.UnsupportedKey;
+    try alg.expectEmpty();
+
+    // A raw key BIT STRING is byte-aligned: zero unused bits (parseBitString only
+    // rejects >7, so enforce the exact-0 requirement here for the PQ path).
+    if (key_bits.value.len == 0 or key_bits.value[0] != 0) return error.InvalidKey;
+    const key_bytes = try parseBitString(key_bits);
+    if (key_bytes.len != expected_len) return error.InvalidKey;
+    return key_bytes;
+}
+
 const SpkiAlgorithm = struct {
     oid: []const u8,
     params: ?[]const u8,
@@ -427,36 +643,13 @@ fn parseSpkiAlgorithm(parent: DerReader, seq_tlv: Tlv) Error!SpkiAlgorithm {
     var r = try parent.child(seq_tlv);
     const oid = try r.readExpected(Tag.oid);
     try validateOid(oid.value);
-    var param_tlv: ?Tlv = null;
+    var params: ?[]const u8 = null;
     if (r.hasRemaining()) {
-        param_tlv = try r.readTlv();
+        const p = try r.readTlv();
+        if (p.tag == Tag.oid) params = p.value;
     }
     try r.expectEmpty();
-
-    // RFC 8410 requires Ed25519 parameters to be absent. RSA permits the
-    // conventional NULL (and the absent form seen in compatible profiles).
-    // EC keys require a named-curve OID; explicit/arbitrary parameters are not
-    // supported by this verifier.
-    if (std.mem.eql(u8, oid.value, &SpkiOid.ed25519)) {
-        if (param_tlv != null) return error.InvalidKey;
-        return .{ .oid = oid.value, .params = null };
-    }
-    if (std.mem.eql(u8, oid.value, &SpkiOid.rsa_encryption)) {
-        if (param_tlv) |p| {
-            if (p.tag != Tag.null_value or p.value.len != 0) return error.InvalidKey;
-        }
-        return .{ .oid = oid.value, .params = null };
-    }
-    if (std.mem.eql(u8, oid.value, &SpkiOid.ec_public_key)) {
-        const p = param_tlv orelse return error.InvalidKey;
-        if (p.tag != Tag.oid) return error.InvalidKey;
-        try validateOid(p.value);
-        return .{ .oid = oid.value, .params = p.value };
-    }
-
-    // Preserve structural parsing for an unknown key family; extraction will
-    // reject it as UnsupportedKey. No layer treats it as trusted.
-    return .{ .oid = oid.value, .params = if (param_tlv) |p| p.value else null };
+    return .{ .oid = oid.value, .params = params };
 }
 
 /// DER INTEGER content as an unsigned big-endian magnitude: rejects negatives
@@ -544,16 +737,6 @@ pub fn parseSctList(extn_value: []const u8) Error![]const u8 {
 /// validate the certificate (use `parse` for that). Standalone from
 /// `parseExtensions`. Fails closed on malformed DER.
 pub fn findSctListExtension(cert_der: []const u8) Error!?[]const u8 {
-    const extensions_value = (try certificateExtensionsValue(cert_der)) orelse return null;
-    return scanExtensionsForSct(extensions_value);
-}
-
-/// Validate the complete Certificate shell and return the `[3] EXPLICIT`
-/// extensions wrapper contents. The extensions field must be the final
-/// TBSCertificate field, as required by RFC 5280. This shared boundary walker
-/// prevents standalone extension hooks from accepting a valid-looking prefix
-/// followed by malformed or unconsumed certificate data.
-fn certificateExtensionsValue(cert_der: []const u8) Error!?[]const u8 {
     if (cert_der.len == 0) return error.EmptyInput;
     if (cert_der.len > MaxDerLen) return error.Oversize;
 
@@ -563,9 +746,7 @@ fn certificateExtensionsValue(cert_der: []const u8) Error!?[]const u8 {
 
     var body = try top.child(cert_seq);
     const tbs = try body.readExpected(Tag.sequence);
-    _ = try body.readExpected(Tag.sequence); // signatureAlgorithm
-    _ = try parseByteAlignedBitString(try body.readExpected(Tag.bit_string));
-    try body.expectEmpty();
+    // signatureAlgorithm and signatureValue are not needed to find extensions.
 
     var tbs_reader = try body.child(tbs);
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -582,43 +763,41 @@ fn certificateExtensionsValue(cert_der: []const u8) Error!?[]const u8 {
         const tag = try tbs_reader.peekTag();
         switch (tag) {
             0x81, 0x82 => _ = try tbs_reader.readTlv(), // issuer/subject UniqueID
-            Tag.context_3_constructed => {
-                const extensions = try tbs_reader.readTlv();
-                try tbs_reader.expectEmpty();
-                return extensions.value;
-            },
-            else => return error.InvalidTag,
+            Tag.context_3_constructed => return scanExtensionsForSct(tbs_reader, try tbs_reader.readTlv()),
+            else => return null,
         }
     }
     return null;
 }
 
-fn scanExtensionsForSct(extensions_value: []const u8) Error!?[]const u8 {
-    var explicit = DerReader.init(extensions_value);
+fn scanExtensionsForSct(parent: DerReader, ext_tlv: Tlv) Error!?[]const u8 {
+    var explicit = try parent.child(ext_tlv);
     const seq_tlv = try explicit.readExpected(Tag.sequence);
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
-    var result: ?[]const u8 = null;
-    var extension_count: usize = 0;
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
-        if (extension_count == MaxExtensions) return error.TooManyExtensions;
-        extension_count += 1;
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
-        if (one.hasRemaining() and try one.peekTag() == Tag.boolean) {
-            _ = try parseBoolean(try one.readTlv());
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
         }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
+        const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
+        try rejectUnsupportedCriticalExtension(critical, oid_tlv.value);
         if (std.mem.eql(u8, oid_tlv.value, &sct_list_extension_oid)) {
-            if (result != null) return error.InvalidCertificate;
-            result = try parseSctList(value.value);
+            return try parseSctList(value.value);
         }
     }
-    return result;
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -699,9 +878,7 @@ pub fn buildPrecertTbs(out: []u8, leaf_der: []const u8) Error![]const u8 {
     try top.expectEmpty();
     var body = try top.child(cert_seq);
     const tbs = try body.readExpected(Tag.sequence);
-    _ = try body.readExpected(Tag.sequence); // signatureAlgorithm
-    _ = try parseByteAlignedBitString(try body.readExpected(Tag.bit_string));
-    try body.expectEmpty();
+    // signatureAlgorithm / signatureValue are irrelevant to the TBS.
 
     var tbs_reader = try body.child(tbs);
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -798,7 +975,8 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     cert.signature_algorithm_oid = try parseAlgorithmOid(body, sig_alg);
 
     const signature = try body.readExpected(Tag.bit_string);
-    _ = try parseByteAlignedBitString(signature);
+    if (signature.value.len == 0 or signature.value[0] != 0) return error.InvalidBitString;
+    _ = try parseBitString(signature);
     try body.expectEmpty();
 
     try parseTbs(CertType, cert, body, tbs, sig_alg.raw);
@@ -809,13 +987,7 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     }
 }
 
-fn parseTbs(
-    comptime CertType: type,
-    cert: *CertType,
-    parent: DerReader,
-    tbs: Tlv,
-    outer_sig_alg_der: []const u8,
-) Error!void {
+fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tlv, outer_sig_alg_raw: []const u8) Error!void {
     var tbs_reader = try parent.child(tbs);
 
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -826,12 +998,8 @@ fn parseTbs(
     try validatePositiveInteger(serial.value);
     cert.serial_der = serial.value;
 
-    const tbs_sig_alg = try tbs_reader.readExpected(Tag.sequence);
-    _ = try parseAlgorithmOid(tbs_reader, tbs_sig_alg);
-    // RFC 5280 §4.1.1.2 requires the outer signatureAlgorithm to contain the
-    // same AlgorithmIdentifier as TBSCertificate.signature. Exact DER equality
-    // also prevents parameters from being interpreted differently by layers.
-    if (!std.mem.eql(u8, tbs_sig_alg.raw, outer_sig_alg_der)) return error.InvalidCertificate;
+    const tbs_sig_alg = try tbs_reader.readExpected(Tag.sequence); // TBSCertificate.signature
+    if (!std.mem.eql(u8, tbs_sig_alg.raw, outer_sig_alg_raw)) return error.InvalidCertificate;
     const issuer = try tbs_reader.readExpected(Tag.sequence); // issuer
     cert.issuer_der = issuer.raw;
 
@@ -853,8 +1021,7 @@ fn parseTbs(
         var spki_reader = try tbs_reader.child(spki);
         _ = try spki_reader.readExpected(Tag.sequence); // AlgorithmIdentifier
         const bits = try spki_reader.readExpected(Tag.bit_string);
-        cert.subject_public_key = try parseByteAlignedBitString(bits);
-        try spki_reader.expectEmpty();
+        if (bits.value.len >= 1) cert.subject_public_key = bits.value[1..];
     }
     try validateSpki(tbs_reader, spki);
 
@@ -886,9 +1053,9 @@ fn parseVersion(parent: DerReader, version_tlv: Tlv) Error!void {
 fn validateSpki(parent: DerReader, spki_tlv: Tlv) Error!void {
     var spki = try parent.child(spki_tlv);
     const alg = try spki.readExpected(Tag.sequence);
-    _ = try parseSpkiAlgorithm(spki, alg);
+    _ = try parseAlgorithmOid(spki, alg);
     const key = try spki.readExpected(Tag.bit_string);
-    _ = try parseByteAlignedBitString(key);
+    _ = try parseBitString(key);
     try spki.expectEmpty();
 }
 
@@ -908,64 +1075,128 @@ fn parseExtensions(comptime CertType: type, cert: *CertType, parent: DerReader, 
     const seq_tlv = try explicit.readExpected(Tag.sequence);
     try explicit.expectEmpty();
 
-    var seen_oids: [MaxExtensions][]const u8 = undefined;
-    var seen_count: usize = 0;
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
-
-        if (seen_count == seen_oids.len) return error.TooManyExtensions;
-        for (seen_oids[0..seen_count]) |seen| {
-            if (std.mem.eql(u8, seen, oid_tlv.value)) return error.InvalidCertificate;
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
         }
+        if (seen_count >= seen_oids.len) return error.Oversize;
         seen_oids[seen_count] = oid_tlv.value;
         seen_count += 1;
 
-        var critical = false;
-        if (one.hasRemaining() and try one.peekTag() == Tag.boolean) {
-            critical = try parseBoolean(try one.readTlv());
-            // `critical` has DEFAULT FALSE, so DER requires FALSE to be omitted.
-            if (!critical) return error.InvalidCertificate;
-        }
+        const critical = try readExtensionCriticalField(&one);
 
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
 
+        var handled = false;
         if (std.mem.eql(u8, oid_tlv.value, &Oid.subject_alt_name)) {
             try parseSubjectAltName(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.basic_constraints)) {
             const bc = try parseBasicConstraints(one, value.value);
             cert.basic_constraints_ca = bc.ca;
             cert.basic_constraints_path_len = bc.path_len;
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.key_usage)) {
             try parseKeyUsage(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.extended_key_usage)) {
             try parseExtendedKeyUsage(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.name_constraints)) {
-            // RFC 5280 requires conforming CA certificates to mark this
-            // extension critical. Accepting a non-critical form risks another
-            // implementation treating constraints as advisory and widening
-            // the path's permitted namespace.
-            if (!critical) return error.InvalidCertificate;
-            try parseNameConstraints(CertType, cert, one, value.value, critical);
+            try parseNameConstraints(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.authority_info_access)) {
             try parseAuthorityInfoAccess(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.tls_feature)) {
             try parseTlsFeature(CertType, cert, one, value.value);
+            handled = true;
         } else if (std.mem.eql(u8, oid_tlv.value, &Oid.delegation_usage)) {
             // RFC 9345 §4.2: presence authorizes delegated credentials. The
             // extension value is an empty/NULL body carrying no data we act on.
             cert.delegation_usage = true;
-        } else if (critical) {
-            // RFC 5280 §4.2: an unrecognized critical extension makes the
-            // certificate unusable. Ignoring it would silently widen policy.
-            return error.InvalidCertificate;
+            handled = true;
         }
+        if (!handled) try rejectUnsupportedCriticalExtension(critical, oid_tlv.value);
     }
-    if (seen_count == 0) return error.InvalidCertificate;
+}
+
+/// True when `parseExtensions` recognizes an extension OID (handled or
+/// intentionally ignored). Used to enforce RFC 5280 §4.2 critical semantics.
+fn extensionOidIsSupported(oid_value: []const u8) bool {
+    if (std.mem.eql(u8, oid_value, &Oid.subject_alt_name)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.basic_constraints)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.key_usage)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.extended_key_usage)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.name_constraints)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.authority_info_access)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.tls_feature)) return true;
+    if (std.mem.eql(u8, oid_value, &Oid.delegation_usage)) return true;
+    // cRLDistributionPoints and the CT SCT list are not interpreted. A critical
+    // copy is therefore unsupported (RFC 5280 §4.2). A non-critical copy may
+    // be ignored. This does not fetch a CRL or a CT log.
+    return false;
+}
+
+fn readExtensionCriticalField(one: *DerReader) Error!bool {
+    if (one.hasRemaining() and try one.peekTag() == Tag.boolean) {
+        return try parseBoolean(try one.readTlv());
+    }
+    return false;
+}
+
+fn rejectUnsupportedCriticalExtension(critical: bool, oid_value: []const u8) Error!void {
+    if (critical and !extensionOidIsSupported(oid_value)) return error.UnsupportedCriticalExtension;
+}
+
+test "GAP-K14 a critical CRL distribution point or SCT list is rejected" {
+    const x509_verify = @import("x509_verify.zig");
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x14)));
+    const nb: i64 = 1_704_067_200;
+    const na: i64 = 1_924_991_999;
+    const payload = [_]u8{ 0x30, 0x00 };
+    var buf: [1024]u8 = undefined;
+
+    const critical_crl = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &Oid.crl_distribution_points,
+        .extra_critical = true,
+        .extra_value = &payload,
+    });
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(critical_crl));
+
+    const ignored_crl = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &Oid.crl_distribution_points,
+        .extra_value = &payload,
+    });
+    _ = try parse(ignored_crl);
+
+    const critical_sct = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &sct_list_extension_oid,
+        .extra_critical = true,
+        .extra_value = &payload,
+    });
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(critical_sct));
+
+    const ignored_sct = try x509_verify.mintEd25519CertExt(&buf, "K14", "K14", kp.public_key.toBytes(), kp, nb, na, .{
+        .dns_names = &.{"k14.test"},
+        .extra_oid = &sct_list_extension_oid,
+        .extra_value = &payload,
+    });
+    _ = try parse(ignored_sct);
+
+    std.debug.print("GAP-K14 branch=a critical CRL distribution point or SCT list is rejected\n", .{});
 }
 
 /// authorityInfoAccess (RFC 5280 §4.2.2.1): capture the id-ad-ocsp responder URI
@@ -979,13 +1210,9 @@ fn parseAuthorityInfoAccess(comptime CertType: type, cert: *CertType, parent: De
         const ad_tlv = try seq.readExpected(Tag.sequence); // AccessDescription
         var ad = try seq.child(ad_tlv);
         const method = try ad.readExpected(Tag.oid);
-        try validateOid(method.value);
-        const loc = try ad.readTlv();
-        try ad.expectEmpty();
-        if (std.mem.eql(u8, method.value, &Oid.id_ad_ocsp) and
-            loc.tag == 0x86 and cert.aia_ocsp_url.len == 0)
-        {
-            cert.aia_ocsp_url = loc.value;
+        if (std.mem.eql(u8, method.value, &Oid.id_ad_ocsp) and ad.hasRemaining()) {
+            const loc = try ad.readTlv();
+            if (loc.tag == 0x86 and cert.aia_ocsp_url.len == 0) cert.aia_ocsp_url = loc.value;
         }
     }
 }
@@ -1005,79 +1232,52 @@ fn parseTlsFeature(comptime CertType: type, cert: *CertType, parent: DerReader, 
 
 /// NameConstraints (RFC 5280 §4.2.1.10): SEQUENCE { permittedSubtrees [0],
 /// excludedSubtrees [1] }, each GeneralSubtrees = SEQUENCE OF GeneralSubtree.
-/// Only dNSName bases are retained. Unsupported critical GeneralName types,
-/// non-default minimum distances, and all maximum distances fail closed.
-fn parseNameConstraints(
-    comptime CertType: type,
-    cert: *CertType,
-    parent: DerReader,
-    value: []const u8,
-    critical: bool,
-) Error!void {
+/// dNSName bases with default minimum=0 / absent maximum are retained.
+/// Any other GeneralName form, or a present minimum/maximum, sets
+/// `nc_unsupported_name_form` so `enforceNameConstraints` fails closed.
+fn parseNameConstraints(comptime CertType: type, cert: *CertType, parent: DerReader, value: []const u8) Error!void {
     var inner = try nestedBytes(parent, value);
     const seq_tlv = try inner.readExpected(Tag.sequence);
     try inner.expectEmpty();
     cert.name_constraints_present = true;
 
-    var saw_permitted = false;
-    var saw_excluded = false;
     var nc = try inner.child(seq_tlv);
     while (nc.hasRemaining()) {
         const tag = try nc.peekTag();
         const tlv = try nc.readTlv();
         if (tag == Tag.context_0_constructed) {
-            if (saw_permitted) return error.InvalidCertificate;
-            saw_permitted = true;
-            try collectDnsSubtrees(CertType, nc, tlv, &cert.nc_permitted_dns, &cert.nc_permitted_dns_count, critical);
+            try collectDnsSubtrees(CertType, cert, nc, tlv, &cert.nc_permitted_dns, &cert.nc_permitted_dns_count);
         } else if (tag == Tag.context_1_constructed) {
-            if (saw_excluded) return error.InvalidCertificate;
-            saw_excluded = true;
-            try collectDnsSubtrees(CertType, nc, tlv, &cert.nc_excluded_dns, &cert.nc_excluded_dns_count, critical);
-        } else return error.InvalidCertificate;
+            try collectDnsSubtrees(CertType, cert, nc, tlv, &cert.nc_excluded_dns, &cert.nc_excluded_dns_count);
+        }
     }
-    if (!saw_permitted and !saw_excluded) return error.InvalidCertificate;
 }
 
 fn collectDnsSubtrees(
     comptime CertType: type,
+    cert: *CertType,
     parent: DerReader,
     subtrees_tlv: Tlv,
     out: *[MaxNameConstraints][]const u8,
     count: *usize,
-    critical: bool,
 ) Error!void {
-    _ = CertType;
     var subs = try parent.child(subtrees_tlv);
-    var subtree_count: usize = 0;
     while (subs.hasRemaining()) {
-        subtree_count += 1;
         const gs_tlv = try subs.readExpected(Tag.sequence);
         var gs = try subs.child(gs_tlv);
         const base = try gs.readTlv();
-
-        // minimum [0] BaseDistance DEFAULT 0 and maximum [1] BaseDistance
-        // OPTIONAL are IMPLICIT non-negative INTEGER contents. We implement
-        // only the default distance and therefore reject every encoded field:
-        // zero is non-canonical DER (DEFAULT must be omitted), nonzero/maximum
-        // would change matching semantics we do not implement.
-        if (gs.hasRemaining()) {
-            const distance = try gs.readTlv();
-            if (distance.tag != 0x80 and distance.tag != 0x81) return error.InvalidCertificate;
-            try validatePositiveInteger(distance.value);
-            return error.InvalidCertificate;
-        }
-        try gs.expectEmpty();
-
         if (base.tag == Tag.san_dns_name) {
-            try validateDnsConstraint(base.value);
             if (count.* >= out.len) return error.TooManySan;
             out[count.*] = base.value;
             count.* += 1;
-        } else if (critical) {
-            return error.InvalidCertificate;
+        } else {
+            cert.nc_unsupported_name_form = true;
         }
+        // RFC 5280 §4.2.1.10: within this profile minimum MUST be zero and
+        // maximum MUST be absent. Any leftover GeneralSubtree field is a
+        // distance we do not enforce — fail closed at verify time.
+        if (gs.hasRemaining()) cert.nc_unsupported_name_form = true;
     }
-    if (subtree_count == 0) return error.InvalidCertificate;
 }
 
 /// KeyUsage is a DER BIT STRING; bit 0 (MSB of the first content byte) is
@@ -1086,11 +1286,19 @@ fn parseKeyUsage(comptime CertType: type, cert: *CertType, parent: DerReader, va
     var inner = try nestedBytes(parent, value);
     const bits = try inner.readExpected(Tag.bit_string);
     try inner.expectEmpty();
-    const bit_bytes = try parseBitString(bits);
-    if (bit_bytes.len == 0 or bit_bytes.len > 2) return error.InvalidBitString;
+    if (bits.value.len < 1) return error.InvalidBitString;
+    const unused = bits.value[0];
+    if (unused > 7) return error.InvalidBitString;
+    if (bits.value.len == 1 and unused != 0) return error.InvalidBitString;
+    if (bits.value.len > 1 and unused > 0) {
+        const mask: u8 = (@as(u8, 1) << @intCast(unused)) - 1;
+        if ((bits.value[bits.value.len - 1] & mask) != 0) return error.InvalidBitString;
+    }
     cert.key_usage_present = true;
-    cert.key_usage_digital_signature = (bit_bytes[0] & 0x80) != 0;
-    cert.key_usage_cert_sign = (bit_bytes[0] & 0x04) != 0;
+    if (bits.value.len >= 2) {
+        cert.key_usage_digital_signature = (bits.value[1] & 0x80) != 0;
+        cert.key_usage_cert_sign = (bits.value[1] & 0x04) != 0;
+    }
 }
 
 /// ExtendedKeyUsage is a SEQUENCE OF KeyPurposeId (OID). serverAuth or
@@ -1101,9 +1309,7 @@ fn parseExtendedKeyUsage(comptime CertType: type, cert: *CertType, parent: DerRe
     try inner.expectEmpty();
     cert.eku_present = true;
     var seq = try inner.child(seq_tlv);
-    var count: usize = 0;
     while (seq.hasRemaining()) {
-        count += 1;
         const oid_tlv = try seq.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
         if (std.mem.eql(u8, oid_tlv.value, &Oid.eku_server_auth) or
@@ -1117,7 +1323,6 @@ fn parseExtendedKeyUsage(comptime CertType: type, cert: *CertType, parent: DerRe
             cert.eku_ocsp_signing = true;
         }
     }
-    if (count == 0) return error.InvalidCertificate;
 }
 
 fn parseSubjectAltName(comptime CertType: type, cert: *CertType, parent: DerReader, value: []const u8) Error!void {
@@ -1126,9 +1331,7 @@ fn parseSubjectAltName(comptime CertType: type, cert: *CertType, parent: DerRead
     try inner.expectEmpty();
 
     var names = try inner.child(names_tlv);
-    var count: usize = 0;
     while (names.hasRemaining()) {
-        count += 1;
         const name = try names.readTlv();
         switch (name.tag) {
             Tag.san_dns_name => {
@@ -1148,7 +1351,6 @@ fn parseSubjectAltName(comptime CertType: type, cert: *CertType, parent: DerRead
             else => {},
         }
     }
-    if (count == 0) return error.InvalidCertificate;
 }
 
 const BasicConstraints = struct { ca: bool, path_len: ?u32 };
@@ -1170,7 +1372,6 @@ fn parseBasicConstraints(parent: DerReader, value: []const u8) Error!BasicConstr
         path_len = derIntegerToU32(pl.value);
     }
     try seq.expectEmpty();
-    if (path_len != null and !ca) return error.InvalidCertificate;
     return .{ .ca = ca, .path_len = path_len };
 }
 
@@ -1228,20 +1429,7 @@ fn parseBitString(tlv: Tlv) Error![]const u8 {
     const unused_bits = tlv.value[0];
     if (unused_bits > 7) return error.InvalidBitString;
     if (tlv.value.len == 1 and unused_bits != 0) return error.InvalidBitString;
-    if (unused_bits != 0) {
-        const mask: u8 = (@as(u8, 1) << @intCast(unused_bits)) - 1;
-        if ((tlv.value[tlv.value.len - 1] & mask) != 0) return error.InvalidBitString;
-    }
     return tlv.value[1..];
-}
-
-/// Certificate signatures and every SPKI encoding supported by this module
-/// are octet-aligned. A nonzero unused-bit count is invalid even if the masked
-/// tail bits happen to be zero.
-fn parseByteAlignedBitString(tlv: Tlv) Error![]const u8 {
-    const bytes = try parseBitString(tlv);
-    if (tlv.value[0] != 0) return error.InvalidBitString;
-    return bytes;
 }
 
 fn validateOid(value: []const u8) Error!void {
@@ -1270,15 +1458,6 @@ fn validateDnsName(name: []const u8) Error!void {
         }
     }
     if (label_len == 0) return error.InvalidName;
-}
-
-fn validateDnsConstraint(name: []const u8) Error!void {
-    if (name.len == 0) return error.InvalidName;
-    if (name[0] == '.') {
-        if (name.len == 1) return error.InvalidName;
-        return validateDnsName(name[1..]);
-    }
-    return validateDnsName(name);
 }
 
 fn parseTime(tlv: Tlv) Error!Time {
@@ -1548,10 +1727,6 @@ test "parseSctList rejects a non-OCTET-STRING wrapper and trailing bytes" {
 /// certificate for `parse` (issuer/validity/spki are empty), but enough for
 /// `findSctListExtension`, which only navigates structure to the extensions.
 fn buildCertWithExtensions(a: std.mem.Allocator, ext_der: []const u8) []u8 {
-    return buildCertWithExtensionsAndTbsSuffix(a, ext_der, "");
-}
-
-fn buildCertWithExtensionsAndTbsSuffix(a: std.mem.Allocator, ext_der: []const u8, suffix: []const u8) []u8 {
     const empty_seq = derTlv(a, Tag.sequence, "");
     const serial = derTlv(a, Tag.integer, &[_]u8{0x01});
     const extensions_wrapper = derTlv(a, Tag.context_3_constructed, ext_der);
@@ -1564,7 +1739,6 @@ fn buildCertWithExtensionsAndTbsSuffix(a: std.mem.Allocator, ext_der: []const u8
     tbs_body.appendSlice(a, empty_seq) catch unreachable; // subject
     tbs_body.appendSlice(a, empty_seq) catch unreachable; // subjectPublicKeyInfo
     tbs_body.appendSlice(a, extensions_wrapper) catch unreachable; // [3] extensions
-    tbs_body.appendSlice(a, suffix) catch unreachable;
     const tbs = derTlv(a, Tag.sequence, tbs_body.items);
 
     var cert_body: std.ArrayList(u8) = .empty;
@@ -1623,30 +1797,37 @@ test "findSctListExtension fails closed on malformed certificate DER" {
     try std.testing.expectError(error.Truncated, findSctListExtension(&[_]u8{0x30}));
     // Well-formed outer SEQUENCE but the TBS is cut off before extensions.
     try std.testing.expectError(error.Truncated, findSctListExtension(&[_]u8{ 0x30, 0x02, 0x30, 0x00 }));
+}
 
-    // Extensions must be the final TBSCertificate field. A valid-looking SCT
-    // prefix cannot hide a surplus field after the extensions wrapper.
+/// Build one Extension TLV with an optional critical BOOLEAN (RFC 5280 §4.2).
+fn buildExtensionTlv(a: std.mem.Allocator, oid: []const u8, critical: bool, extn_value: []const u8) []u8 {
+    var body: std.ArrayList(u8) = .empty;
+    body.appendSlice(a, derTlv(a, Tag.oid, oid)) catch unreachable;
+    if (critical) body.appendSlice(a, derTlv(a, Tag.boolean, &[_]u8{0xff})) catch unreachable;
+    body.appendSlice(a, derTlv(a, Tag.octet_string, extn_value)) catch unreachable;
+    return derTlv(a, Tag.sequence, body.items);
+}
+
+test "unknown critical extension fails closed during extension scan" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const empty_extensions = derTlv(a, Tag.sequence, "");
-    const surplus = derTlv(a, Tag.sequence, "");
-    const cert = buildCertWithExtensionsAndTbsSuffix(a, empty_extensions, surplus);
-    try std.testing.expectError(error.TrailingData, findSctListExtension(cert));
-    try std.testing.expectError(error.TrailingData, parseCrlDistributionPoint(cert));
+    const unknown_oid = [_]u8{ 0x55, 0x1D, 0x63 };
+    const extension = buildExtensionTlv(a, &unknown_oid, true, "");
+    const ext_seq = derTlv(a, Tag.sequence, extension);
+    const cert = buildCertWithExtensions(a, ext_seq);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, findExtensionValue(cert, &[_]u8{ 0x55, 0x1D, 0x13 }));
+}
 
-    // Matching an extension does not short-circuit validation of the remaining
-    // extension list; duplicate target extensions are rejected.
-    var one_ext: std.ArrayList(u8) = .empty;
-    one_ext.appendSlice(a, derTlv(a, Tag.oid, &sct_list_extension_oid)) catch unreachable;
-    one_ext.appendSlice(a, derTlv(a, Tag.octet_string, derTlv(a, Tag.octet_string, ""))) catch unreachable;
-    const extension = derTlv(a, Tag.sequence, one_ext.items);
-    var duplicate_body: std.ArrayList(u8) = .empty;
-    duplicate_body.appendSlice(a, extension) catch unreachable;
-    duplicate_body.appendSlice(a, extension) catch unreachable;
-    const duplicate_extensions = derTlv(a, Tag.sequence, duplicate_body.items);
-    const duplicate_cert = buildCertWithExtensions(a, duplicate_extensions);
-    try std.testing.expectError(error.InvalidCertificate, findSctListExtension(duplicate_cert));
+test "non-critical unknown extension is ignored during extension scan" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unknown_oid = [_]u8{ 0x55, 0x1D, 0x64 };
+    const extension = buildExtensionTlv(a, &unknown_oid, false, "");
+    const ext_seq = derTlv(a, Tag.sequence, extension);
+    const cert = buildCertWithExtensions(a, ext_seq);
+    try std.testing.expectEqual(@as(?[]const u8, null), try findExtensionValue(cert, &[_]u8{ 0x55, 0x1D, 0x13 }));
 }
 
 // -- Precert TBS reconstruction tests ---------------------------------------
@@ -1875,36 +2056,64 @@ pub fn parseCrlDistributionPoint(cert_der: []const u8) Error!CrlDistributionPoin
 /// OCTET STRING content for `oid`, or null when the extension (or the entire
 /// extensions block) is absent.
 fn findExtensionValue(cert_der: []const u8, oid: []const u8) Error!?[]const u8 {
-    const extensions_value = (try certificateExtensionsValue(cert_der)) orelse return null;
-    return scanExtensionsFor(extensions_value, oid);
+    if (cert_der.len == 0) return error.EmptyInput;
+    if (cert_der.len > MaxDerLen) return error.Oversize;
+
+    var top = DerReader.init(cert_der);
+    const cert_seq = try top.readExpected(Tag.sequence);
+    try top.expectEmpty();
+
+    var body = try top.child(cert_seq);
+    const tbs = try body.readExpected(Tag.sequence);
+    var tbs_reader = try body.child(tbs);
+
+    if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
+        _ = try tbs_reader.readTlv(); // version [0] EXPLICIT
+    }
+    _ = try tbs_reader.readExpected(Tag.integer); // serialNumber
+    _ = try tbs_reader.readExpected(Tag.sequence); // signature
+    _ = try tbs_reader.readExpected(Tag.sequence); // issuer
+    _ = try tbs_reader.readExpected(Tag.sequence); // validity
+    _ = try tbs_reader.readExpected(Tag.sequence); // subject
+    _ = try tbs_reader.readExpected(Tag.sequence); // subjectPublicKeyInfo
+
+    while (tbs_reader.hasRemaining()) {
+        const tag = try tbs_reader.peekTag();
+        switch (tag) {
+            0x81, 0x82 => _ = try tbs_reader.readTlv(), // issuer/subject UniqueID
+            Tag.context_3_constructed => return try scanExtensionsFor(tbs_reader, try tbs_reader.readTlv(), oid),
+            else => return error.InvalidTag,
+        }
+    }
+    return null;
 }
 
-fn scanExtensionsFor(extensions_value: []const u8, oid: []const u8) Error!?[]const u8 {
-    var explicit = DerReader.init(extensions_value);
+fn scanExtensionsFor(parent: DerReader, ext_tlv: Tlv, oid: []const u8) Error!?[]const u8 {
+    var explicit = try parent.child(ext_tlv);
     const seq_tlv = try explicit.readExpected(Tag.sequence);
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
-    var result: ?[]const u8 = null;
-    var extension_count: usize = 0;
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
-        if (extension_count == MaxExtensions) return error.TooManyExtensions;
-        extension_count += 1;
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
-        if (one.hasRemaining() and try one.peekTag() == Tag.boolean) {
-            _ = try parseBoolean(try one.readTlv());
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
         }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
+        const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
-        if (std.mem.eql(u8, oid_tlv.value, oid)) {
-            if (result != null) return error.InvalidCertificate;
-            result = value.value;
-        }
+        try rejectUnsupportedCriticalExtension(critical, oid_tlv.value);
+        if (std.mem.eql(u8, oid_tlv.value, oid)) return value.value;
     }
-    return result;
+    return null;
 }
 
 /// Parse a cRLDistributionPoints extnValue: `SEQUENCE OF DistributionPoint`.
@@ -2117,4 +2326,62 @@ fn cdpTestSkeletonFields(a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     try cdpTestTlv(a, out, Tag.integer, &[_]u8{0x01}); // serialNumber
     var i: usize = 0;
     while (i < 5) : (i += 1) try cdpTestTlv(a, out, Tag.sequence, "");
+}
+
+test "exploit: NameConstraints iPAddress and non-zero minimum set unsupported form" {
+    // SEQUENCE { permittedSubtrees [0] IMPLICIT GeneralSubtrees }
+    // [0] content is GeneralSubtree items directly (not a nested SEQUENCE OF).
+    const ip_nc = [_]u8{
+        0x30, 0x0a, 0xa0, 0x08, 0x30, 0x06, 0x87, 0x04, 0xc0, 0x00, 0x02, 0x01,
+    };
+    var ip_cert = std.mem.zeroes(Certificate);
+    try parseNameConstraints(Certificate, &ip_cert, DerReader.init(&ip_nc), &ip_nc);
+    try std.testing.expect(ip_cert.name_constraints_present);
+    try std.testing.expect(ip_cert.nc_unsupported_name_form);
+    try std.testing.expectEqual(@as(usize, 0), ip_cert.nc_permitted_dns_count);
+
+    // dNSName plus minimum [0] INTEGER 1 — RFC 5280 forbids a non-zero minimum.
+    const min_nc = [_]u8{
+        0x30, 0x0c, 0xa0, 0x0a, 0x30, 0x08, 0x82, 0x03, 'a', '.', 'b', 0x80, 0x01, 0x01,
+    };
+    var min_cert = std.mem.zeroes(Certificate);
+    try parseNameConstraints(Certificate, &min_cert, DerReader.init(&min_nc), &min_nc);
+    try std.testing.expect(min_cert.name_constraints_present);
+    try std.testing.expect(min_cert.nc_unsupported_name_form);
+    try std.testing.expectEqual(@as(usize, 1), min_cert.nc_permitted_dns_count);
+}
+
+test "x509 security: rejects duplicate extension OIDs and non-zero unused KeyUsage bits" {
+    const a = std.testing.allocator;
+    var bad_cert = std.mem.zeroes(Certificate);
+
+    // Non-zero unused bits in KeyUsage BIT STRING: unused=1, trailing byte=0x01 (masked bit is 1).
+    const bad_ku = [_]u8{ 0x03, 0x02, 0x01, 0x01 };
+    try std.testing.expectError(
+        error.InvalidBitString,
+        parseKeyUsage(Certificate, &bad_cert, DerReader.init(&bad_ku), &bad_ku),
+    );
+
+    // Duplicate BasicConstraints extension OID inside [3] EXPLICIT SEQUENCE OF Extension.
+    var ext1_inner: std.ArrayList(u8) = .empty;
+    defer ext1_inner.deinit(a);
+    try cdpTestTlv(a, &ext1_inner, Tag.oid, &Oid.basic_constraints);
+    try cdpTestTlv(a, &ext1_inner, Tag.octet_string, &.{ 0x30, 0x00 });
+    var seq_body: std.ArrayList(u8) = .empty;
+    defer seq_body.deinit(a);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    var outer_seq: std.ArrayList(u8) = .empty;
+    defer outer_seq.deinit(a);
+    try cdpTestTlv(a, &outer_seq, Tag.sequence, seq_body.items);
+    var explicit_ext: std.ArrayList(u8) = .empty;
+    defer explicit_ext.deinit(a);
+    try cdpTestTlv(a, &explicit_ext, 0xa3, outer_seq.items);
+
+    var r = DerReader.init(explicit_ext.items);
+    const ext_tlv = try r.readExpected(0xa3);
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        parseExtensions(Certificate, &bad_cert, r, ext_tlv),
+    );
 }

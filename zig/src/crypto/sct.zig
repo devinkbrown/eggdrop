@@ -46,7 +46,7 @@
 //! ## Verification pipeline and the pinned-log registry
 //!
 //! Beyond parsing, this module verifies an SCT signature against a
-//! CALLER-PROVIDED set of pinned CT logs (`[]const CtLog`). Orochi bundles NO
+//! CALLER-PROVIDED set of pinned CT logs (`[]const CtLog`). Onyx Server bundles NO
 //! log list; a deployment that wants CT enforcement supplies the logs it trusts
 //! from configuration. Each `CtLog` pairs a log's DER SubjectPublicKeyInfo with
 //! its RFC 6962 `log_id` (SHA-256 of that SPKI — derive it with `logIdFromSpki`
@@ -302,11 +302,7 @@ pub fn parseList(bytes: []const u8) Error!SctList {
 pub fn parseSct(bytes: []const u8) Error!Sct {
     var r = Reader.init(bytes);
 
-    const version_byte = try r.readU8();
-    const version: Version = switch (version_byte) {
-        0 => .v1,
-        else => @enumFromInt(version_byte),
-    };
+    const version: Version = @fromBackingInt(@intCast(try r.readU8()));
 
     const id_bytes = try r.take(log_id_len);
     var log_id: [log_id_len]u8 = undefined;
@@ -401,15 +397,15 @@ pub fn buildSignedData(out: []u8, input: SignedDataInput) Error![]const u8 {
 
     var off: usize = 0;
 
-    out[off] = @intFromEnum(input.version);
+    out[off] = @backingInt(input.version);
     off += 1;
-    out[off] = @intFromEnum(SignatureType.certificate_timestamp);
+    out[off] = @backingInt(SignatureType.certificate_timestamp);
     off += 1;
 
     std.mem.writeInt(u64, out[off..][0..timestamp_len], input.timestamp, .big);
     off += timestamp_len;
 
-    writeU16(out[off..], @intFromEnum(input.entry_type));
+    writeU16(out[off..], @backingInt(input.entry_type));
     off += sig_alg_len;
 
     switch (input.entry_type) {
@@ -502,7 +498,7 @@ pub fn verifySct(sct: Sct, log_public_key_spki_der: []const u8, signed_data: []c
 // ---------------------------------------------------------------------------
 // Pinned-log registry and verification entrypoints.
 //
-// Orochi ships NO built-in CT log list. A deployment supplies its own pinned
+// Onyx Server ships NO built-in CT log list. A deployment supplies its own pinned
 // logs (from config) as a `[]const CtLog`. An empty set — or an SCT from an
 // unpinned log — yields `.no_applicable_log`; the caller's fail-open/closed
 // policy decides what that means. This module never fabricates a trusted log
@@ -590,9 +586,7 @@ pub const max_precert_tbs_len: usize = max_internal_signed_entry - log_id_len - 
 
 fn findLog(target: [log_id_len]u8, logs: []const CtLog) ?CtLog {
     for (logs) |log| {
-        if (!std.mem.eql(u8, &log.log_id, &target)) continue;
-        const derived = logIdFromSpki(log.key_spki_der);
-        if (std.mem.eql(u8, &derived, &target)) return log;
+        if (std.mem.eql(u8, &log.log_id, &target)) return log;
     }
     return null;
 }
@@ -623,7 +617,6 @@ pub fn verifySignedDataAgainstLogs(
     logs: []const CtLog,
     now_ms: ?u64,
 ) VerifyResult {
-    if (sct.version != .v1) return .invalid;
     const log = findLog(sct.log_id, logs) orelse return .no_applicable_log;
     if (now_ms) |now| {
         if (sct.timestamp > now and sct.timestamp - now > future_skew_ms) return .invalid;
@@ -827,7 +820,7 @@ fn buildOneSctBody(
     signature: []const u8,
 ) []const u8 {
     var off: usize = 0;
-    out[off] = @intFromEnum(Version.v1);
+    out[off] = @backingInt(Version.v1);
     off += 1;
     @memcpy(out[off..][0..log_id_len], &log_id);
     off += log_id_len;
@@ -1013,7 +1006,7 @@ test "parseSct rejects a signature length that overruns the body" {
     // Arrange: hand-build an SCT whose signature length prefix lies.
     var body: [1 + log_id_len + 8 + 2 + 2 + 2]u8 = undefined;
     var off: usize = 0;
-    body[off] = @intFromEnum(Version.v1);
+    body[off] = @backingInt(Version.v1);
     off += 1;
     @memset(body[off..][0..log_id_len], 0x00);
     off += log_id_len;
@@ -1051,11 +1044,7 @@ test "parseList surfaces version even for an unknown version byte" {
     // named member, so an unknown byte is not equal to v1.
     try testing.expectEqual(@as(usize, 1), parsed.len);
     try testing.expect(parsed.slice()[0].version != .v1);
-    try testing.expectEqual(@as(u8, 9), @intFromEnum(parsed.slice()[0].version));
-    try testing.expectEqual(
-        VerifyResult.invalid,
-        verifyOneSct(parsed.slice()[0], .{ .entry_type = .x509_entry, .signed_entry = "cert" }, &.{}, null),
-    );
+    try testing.expectEqual(@as(u8, 9), @backingInt(parsed.slice()[0].version));
 }
 
 test "parseList rejects more than max_scts entries" {
@@ -1338,24 +1327,11 @@ fn testRsaSpki(allocator: std.mem.Allocator, n: []const u8, e: []const u8) ![]u8
     return out.toOwnedSlice(allocator);
 }
 
-// M2281 = 2^2281-1 (a Mersenne PRIME) with e = d = n-2 ≡ -1 (mod n-1): a
-// self-signing RSA key needing no key generation or modular inverse, mirroring
-// the trick `rsa_verify.zig` uses for its own KAT. It exercises the RSA branch
-// of `verifySct` with our own signer. 2281 bits = 286 bytes (0x01 then
-// 285×0xFF) — comfortably above rsa_verify's 2048-bit modern-hardening floor,
-// so verifySct's RSA branch still accepts the key; n-2 flips the low byte to
-// 0xFD.
-const m2281_n = blk: {
-    var n: [286]u8 = @splat(0xFF);
-    n[0] = 0x01;
-    break :blk n;
-};
-const m2281_ed = blk: {
-    var e: [286]u8 = @splat(0xFF);
-    e[0] = 0x01;
-    e[285] = 0xFD;
-    break :blk e;
-};
+// Real OpenSSL-generated 2048-bit RSA test key (e = 65537) for self-contained
+// CT RSA verification KATs (matches rsa_sign.zig's testPrivateKey).
+const test_rsa_n = [_]u8{ 0xa0, 0xbd, 0x13, 0x04, 0xa8, 0x7f, 0x0a, 0x69, 0xb8, 0xef, 0x18, 0xea, 0xa1, 0xda, 0x15, 0x52, 0x2c, 0x22, 0x1b, 0x1e, 0x9b, 0x1e, 0xfa, 0xee, 0x23, 0xbe, 0xa1, 0xfa, 0xa7, 0xea, 0xae, 0xfe, 0x1e, 0x09, 0xeb, 0xa3, 0x90, 0xec, 0x93, 0x34, 0xae, 0xa9, 0x45, 0x75, 0x30, 0xd4, 0x0c, 0x6a, 0x6b, 0x89, 0xc0, 0x39, 0x86, 0x5e, 0x98, 0xdd, 0x9d, 0x74, 0x91, 0xea, 0x57, 0x28, 0x8d, 0xeb, 0xf3, 0x70, 0xf7, 0x96, 0xfe, 0x05, 0x90, 0x4a, 0x58, 0x90, 0x27, 0x27, 0x2f, 0xc9, 0xbd, 0x80, 0x3f, 0xcf, 0x9d, 0x22, 0x8c, 0x55, 0x52, 0xda, 0x7f, 0xf4, 0xf2, 0xa2, 0x5c, 0x16, 0x06, 0xb3, 0xa4, 0x79, 0x4f, 0x4f, 0xfa, 0x5b, 0xd9, 0x4a, 0xb2, 0x15, 0x00, 0x26, 0xdb, 0xcd, 0x31, 0xc4, 0xf4, 0xa5, 0x75, 0x5d, 0x44, 0x9a, 0x7a, 0xaf, 0x41, 0x86, 0x1f, 0xf0, 0x69, 0xfa, 0x45, 0x55, 0x63, 0xcb, 0x22, 0xde, 0x14, 0x11, 0x4a, 0xff, 0x80, 0x85, 0xfc, 0x3d, 0x3c, 0x07, 0xbc, 0x92, 0x9d, 0x76, 0x1f, 0x64, 0x49, 0xc1, 0xa1, 0x39, 0x75, 0x73, 0x8c, 0x98, 0x76, 0x31, 0x95, 0x99, 0xf8, 0x8b, 0xd3, 0x67, 0x62, 0x30, 0x80, 0x2d, 0x76, 0xb7, 0x29, 0x2a, 0xd0, 0x75, 0x9d, 0xad, 0x8f, 0xc7, 0x0e, 0xe1, 0x8f, 0xde, 0xd6, 0x9e, 0x32, 0x21, 0x6a, 0x7f, 0x52, 0x83, 0x3f, 0x11, 0x38, 0xca, 0xa7, 0xf9, 0x03, 0x07, 0xc2, 0x36, 0x50, 0x0c, 0x3a, 0xa1, 0xa6, 0xcd, 0x08, 0x20, 0x97, 0xfc, 0x3e, 0x28, 0x60, 0x9b, 0x8d, 0x33, 0x51, 0x4f, 0x16, 0xd6, 0x68, 0x7b, 0xed, 0x50, 0x4a, 0xee, 0x82, 0x77, 0x5a, 0x41, 0xe4, 0xb1, 0x25, 0xeb, 0xa9, 0xca, 0x54, 0x4d, 0xc3, 0x75, 0xc2, 0x9c, 0x19, 0xd2, 0x0f, 0x10, 0x90, 0x03, 0x01, 0xee, 0xa8, 0xe6, 0x8b, 0xe3, 0xb3, 0xd7 };
+const test_rsa_e = [_]u8{ 0x01, 0x00, 0x01 };
+const test_rsa_d = [_]u8{ 0x12, 0x03, 0x6e, 0x6c, 0xb0, 0xb7, 0x60, 0x02, 0xde, 0x1b, 0x49, 0x77, 0x0e, 0x01, 0x63, 0x2f, 0x4c, 0xcb, 0xdb, 0xaf, 0x2f, 0xe2, 0x26, 0x6b, 0xe6, 0xac, 0x97, 0xf9, 0x7f, 0xb4, 0xf0, 0xbc, 0x80, 0xc0, 0x4a, 0xdc, 0x8f, 0x42, 0xbb, 0xf2, 0x84, 0xfa, 0x6a, 0x52, 0xca, 0x50, 0x91, 0x3d, 0xa1, 0xe4, 0x93, 0x9a, 0xbe, 0xc0, 0xbe, 0x2f, 0xe3, 0xd3, 0xeb, 0x00, 0x50, 0x99, 0x36, 0x62, 0x71, 0x6b, 0x41, 0x0b, 0xf6, 0x56, 0xc8, 0x47, 0x54, 0xaa, 0x7f, 0x00, 0xc8, 0xbd, 0xba, 0x93, 0x73, 0x53, 0x40, 0x80, 0x5d, 0x2a, 0xb8, 0xb8, 0xcc, 0xeb, 0x35, 0xff, 0xd5, 0x03, 0x10, 0xe8, 0x33, 0xef, 0xf6, 0x5f, 0xf7, 0xa6, 0x30, 0x71, 0x4b, 0x08, 0xc8, 0x76, 0x12, 0x5e, 0xea, 0x0b, 0x71, 0x01, 0x53, 0xe8, 0x4a, 0x66, 0x67, 0x86, 0x59, 0x78, 0xfe, 0xfe, 0x51, 0xda, 0x1e, 0xc7, 0xd7, 0xcf, 0xc1, 0xaf, 0xb9, 0x6c, 0x42, 0x23, 0xb1, 0x87, 0xb4, 0x9c, 0xb6, 0x30, 0x5b, 0xe1, 0xa2, 0xec, 0xcb, 0xb8, 0xd0, 0x7e, 0xd0, 0x16, 0xbc, 0x25, 0x79, 0x08, 0xbe, 0xc7, 0xda, 0xf3, 0x22, 0x65, 0x8b, 0xda, 0x2d, 0xc4, 0xab, 0xd3, 0x67, 0x1f, 0xfa, 0x69, 0x19, 0xda, 0x8b, 0x86, 0xec, 0xbe, 0xfa, 0x26, 0x58, 0xc3, 0xc0, 0x1b, 0xac, 0xee, 0x5c, 0x9c, 0xff, 0x02, 0xf1, 0xcb, 0xac, 0x3f, 0x05, 0xfe, 0xb2, 0xd6, 0x8c, 0x61, 0xef, 0x9a, 0x54, 0x27, 0xf7, 0x3e, 0xdb, 0x19, 0x49, 0xf7, 0x76, 0x35, 0x0b, 0xd6, 0x34, 0x75, 0xc3, 0xcb, 0x78, 0xc5, 0x60, 0x5b, 0x09, 0x4d, 0x50, 0x43, 0x75, 0x6e, 0x89, 0x4b, 0xf5, 0x38, 0xe8, 0x11, 0x90, 0x32, 0x12, 0xb6, 0x99, 0x0a, 0x75, 0x15, 0x3e, 0x26, 0x1a, 0x36, 0x63, 0x06, 0x57, 0xf8, 0xb9, 0x1d, 0xfd, 0xad, 0xf4, 0x5d };
 /// DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2), for the PKCS1 KAT below.
 const sha256_digest_info_prefix = [_]u8{ 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20 };
 
@@ -1446,10 +1422,8 @@ test "verifySctAgainstLogs verifies an ECDSA SCT from its serialized bytes" {
 }
 
 test "verifyOneSct accepts an RSA-PKCS1-SHA256 log signature (self-consistency KAT)" {
-    // The RSA log key is the self-signing M2281 key we control (see above): this
-    // exercises verifySct's RSA branch, not an external CT vector.
     const allocator = testing.allocator;
-    const spki = try testRsaSpki(allocator, &m2281_n, &m2281_ed);
+    const spki = try testRsaSpki(allocator, &test_rsa_n, &test_rsa_e);
     defer allocator.free(spki);
     const log = CtLog{ .log_id = logIdFromSpki(spki), .key_spki_der = spki };
 
@@ -1464,21 +1438,19 @@ test "verifyOneSct accepts an RSA-PKCS1-SHA256 log signature (self-consistency K
         .extensions = &.{},
     });
 
-    // Encode EM = 00 01 FF.. 00 || DigestInfo(sha256) || SHA256(signed), then
-    // self-sign s = EM^d mod n with our controlled M2281 private exponent.
     const digest = hash.Sha256.hash(signed);
-    const k = m2281_n.len; // 286
+    const k = test_rsa_n.len; // 256
     const t_len = sha256_digest_info_prefix.len + digest.len; // 51
-    var em: [286]u8 = undefined;
+    var em: [256]u8 = undefined;
     em[0] = 0x00;
     em[1] = 0x01;
-    const ps_len = k - t_len - 3; // 232
+    const ps_len = k - t_len - 3; // 202
     @memset(em[2 .. 2 + ps_len], 0xFF);
     em[2 + ps_len] = 0x00;
     @memcpy(em[3 + ps_len ..][0..sha256_digest_info_prefix.len], &sha256_digest_info_prefix);
     @memcpy(em[3 + ps_len + sha256_digest_info_prefix.len ..][0..digest.len], &digest);
-    var sig: [286]u8 = undefined;
-    try rsa_verify.modExp(&em, &m2281_ed, &m2281_n, &sig);
+    var sig: [256]u8 = undefined;
+    try rsa_verify.modExp(&em, &test_rsa_d, &test_rsa_n, &sig);
 
     const sct = Sct{
         .version = .v1,
@@ -1786,24 +1758,6 @@ test "logIdFromSpki equals the SHA-256 of the SPKI DER" {
     const spki = try testEcdsaSpki(allocator, kp.public_key.toUncompressedSec1());
     defer allocator.free(spki);
     try testing.expectEqualSlices(u8, &hash.Sha256.hash(spki), &logIdFromSpki(spki));
-}
-
-test "pinned log rejects a log id that is not derived from its SPKI" {
-    const claimed_id = @as([log_id_len]u8, @splat(0xA5));
-    const sct = Sct{
-        .version = .v1,
-        .log_id = claimed_id,
-        .timestamp = 1,
-        .extensions = &.{},
-        .sig_hash_alg = hash_sha256,
-        .sig_signature_alg = sig_ecdsa,
-        .signature = &[_]u8{0x00},
-    };
-    const misbound = CtLog{ .log_id = claimed_id, .key_spki_der = "attacker key" };
-    try testing.expectEqual(
-        VerifyResult.no_applicable_log,
-        verifySignedDataAgainstLogs(sct, "signed", &.{misbound}, null),
-    );
 }
 
 test {

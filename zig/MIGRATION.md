@@ -1,5 +1,7 @@
 # eggdrop → Zig migration ("Zigdrop")
 
+> **Migration Complete (2026-12):** All 9 phases are implemented and verified. Built-in C core, `libop`, `opssl`, `LMDB`, Meson build files, and legacy C documentation have been removed from the repository; custom legacy C `.so` modules are supported via the standalone C-ABI SDK ([`zig/compat/`](compat/)) and drop-in module compiler (`zig build modules`). See [`../doc/ARCHITECTURE.md`](../doc/ARCHITECTURE.md).
+
 **Naming (decided 2026-07-18, Devin):** the Zig implementation this migration
 produces will be called **Zigdrop**. The C source tree stays `eggdrop` (it's
 the strangler-fig target, not being renamed) — the git repo path, branch
@@ -105,17 +107,26 @@ itself owns.
   (`tclpython.c`) needs its own behavior-parity pass since it's the seam
   between the two script engines. This is a SERIOUS scope addition, not an
   afterthought — treat it as equal in weight to the Tcl bridge in sequencing.
-- **TOML config stays, PLUS legacy `.conf` translation (decided 2026-07-18,
-  Devin: "all old configs can get translated etc").** This fork already
-  supports BOTH: TOML is the modern format (`eggdrop.toml`,
+- **TOML config stays, PLUS legacy `.conf` support and `.conf` → `.toml` converter
+  (decided 2026-07-18 & 2026-12-16, Devin: "all old configs can get translated etc",
+  "i want to fully support old configs and toml and convert the old confs to tomls").**
+  This fork already supports BOTH: TOML is the modern format (`eggdrop.toml`,
   `eggdrop-basic.toml`, `eggdrop-libera-perf.toml`) and legacy `.conf` files
-  (`eggdrop.conf`, `eggdrop-basic.conf`, Tcl-flavored `loadmodule`/`set`
-  syntax) still load directly — see `FEATURES`: "Legacy .conf files still
-  supported." Zigdrop must preserve BOTH paths: parse TOML natively (Zig
-  implementation, `libop/src/toml.c` is the C reference for the schema only)
-  AND either load legacy `.conf` directly or translate it to the TOML shape
-  on load — a user's existing `.conf` must keep working without hand-editing,
-  whichever mechanism achieves that.
+  (`eggdrop.conf`, `eggdrop-basic.conf`, Tcl-flavored `loadmodule`/`set` syntax)
+  still load directly — see `FEATURES`: "Legacy .conf files still supported."
+  Zigdrop preserves BOTH paths natively AND ships a built-in `.conf` → `.toml`
+  converter (`config.conf2toml` / `--convert-conf`) so legacy configs load
+  unmodified or can be permanently converted to TOML.
+- **All 21 built-in Eggdrop modules rewritten in Zig PLUS C-ABI module
+  compatibility layer (decided 2026-12-16, Devin: "you should rewrite the
+  modules that ship with eggdrop but have a compat layer to be able to support
+  old custom modules written for the old eggdrop source").**
+  Every module shipping with Eggdrop (blowfish, pbkdf2, channels, server, irc,
+  ctcp, share, filesys, transfer, notes, console, dns, ident, seen, uptime,
+  woobie, assoc, compress, wire, python, twitch) is rewritten in pure modernized
+  Zig with 1:1 behavioral parity, AND Zigdrop provides a C ABI compatibility
+  shim (`Function *global` dispatch table + `.so` `dlopen` loader) so existing
+  third-party custom C modules compiled against Eggdrop continue to load and run.
 - **Full feature parity — stock eggdrop core AND this fork's additions
   (decided 2026-07-18, Devin: "support all features of the core eggdrop but
   with massive security boost").** This supersedes the earlier narrower
@@ -138,8 +149,19 @@ itself owns.
   fork's own additions (async thread-pool read-ahead, DNS resolution cache,
   WebUI, DCC transfer-rate/ETA, MOTD/banner caching). Check `git log
   --oneline` on the C tree too — `FEATURES` is a snapshot, not guaranteed
-  exhaustive. Losing a feature during rewrite is a regression, never a
+  exhaustively verified. Losing a feature during rewrite is a regression, never a
   simplification.
+- **Heavily modernized Zig architecture with 1:1 carbon-copy behavioral parity
+  (decided 2026-12-16, Devin: "massive rewrite and modernize all code to zig and
+  support all the same tcls and python 1:1 parity... all modern event system
+  everything but be a carbon copy of the c version behavior").** Internally,
+  Zigdrop uses modern Zig idioms—a clean Zig-native async/event reactor system,
+  explicit allocators/arenas, typed errors, and memory-safe bounds checking.
+  Externally and behaviorally, it must act as a **1:1 carbon copy** of C
+  Eggdrop across every subsystem: DCC chat/file/partyline/telnet, botnet
+  linking & sharing, IRC/IRCv3/IRCX/Twitch, WebUI, userfile/channel/ban/exempt/
+  invite/flood logic, TOML + legacy `.conf`, all 21 built-in modules, and
+  unmodified Tcl + Python (239 commands) scripting parity.
 - **Massive security boost (Devin, 2026-07-18) — a design pillar, not a
   checkbox.** The C baseline (see `FEATURES`'s Security section) is already
   real: CSPRNG (getrandom(2)/arc4random_buf) for all randomness, PBKDF2-SHA256
@@ -168,8 +190,8 @@ itself owns.
     IRC protocol parser and script-command dispatch too (hostile/malformed
     input handling), not just the crypto layer.
   - Adversarial/exploit-style testing (attack the daemon, prove it fails
-    closed, harden what breaks) is real future scope — orochi has a mature
-    pattern for this (`orochi-hardener`: build→attack→harden loop, committed
+    closed, harden what breaks) is real future scope — Onyx Server has a mature
+    pattern for this (`onyx-server` hardener: build→attack→harden loop, committed
     regression tests for every hole found). A Zigdrop-equivalent agent is a
     reasonable future addition once there's a running daemon to attack; not
     needed yet at the primitives/crypto-foundation stage.
@@ -177,8 +199,8 @@ itself owns.
 ## Sequencing (strangler fig)
 
 1. **Zig-native primitives layer** (this step). Not a port of `libop` itself
-   — `libop` is shared C infra used by other C projects (ophion, orochi) and
-   stays untouched ON DISK (never edited). But per the 100% Zig / zero C
+   — `libop` is shared C infra used by other C projects (ophion, Onyx Server)
+   and stays untouched ON DISK (never edited). But per the 100% Zig / zero C
    constraint above, Zigdrop links NONE of it — every primitive `libop`
    provides gets its own Zig equivalent here (strbuf, arena, htab,
    event/reactor, and whatever else eggdrop's core actually needs from it —
@@ -188,11 +210,11 @@ itself owns.
 1b. **TLS layer** (parallel to primitives, transport-agnostic — no reactor
     dependency yet). **REUSE, do not reimplement**: Devin's explicit
     instruction is "do not implement a new TLS layer, use the one from
-    orochi/onyx." Orochi's Armor stack (`/home/kain/onyx-server/src/crypto/`,
+    Onyx Server." Onyx Server's Armor stack (`/home/kain/onyx-server/src/crypto/`,
     read-only reference, never edited) is ALREADY Zig — unlike the C→Zig
     primitives in step 1, there is no language-translation step here, so
     the goal is code reuse via minimal adaptation, not a redesign inspired
-    by orochi. Orochi is Devin's own AGPL-3.0-or-later project; as sole
+    by Onyx Server. Onyx Server is Devin's own AGPL-3.0-or-later project; as sole
     copyright holder he's relicensing the reused subset GPL-2.0-or-later
     for eggdrop.
 
@@ -202,18 +224,18 @@ itself owns.
     reliability signal is its KAT/Wycheproof/fuzz test coverage
     (`tls_kat.zig`, `wycheproof_kat.zig`, `tls_fuzz.zig`, etc.), not maturity
     by reputation. This raises the bar on the "reuse, don't reinvent" rule
-    above rather than lowering it: the port must carry orochi's tested logic
+    above rather than lowering it: the port must carry Armor's tested logic
     AND its test coverage forward intact — never assume a piece is "probably
     fine" because it's TLS-shaped, and never let eggdrop-tls improvise a
-    "simpler" version of anything orochi already got right through testing. Adapt the reusable TLS 1.3 + hardened-TLS-1.2 +
+    "simpler" version of anything Armor already got right through testing. Adapt the reusable TLS 1.3 + hardened-TLS-1.2 +
     PQ-hybrid-KX + x509/OCSP subset into `zig/src/crypto/`, replacing
     opssl's role for IRC server connections + the WebUI HTTPS listener —
     keeping the actual protocol/crypto logic (handshake state machine,
     record layer, KX combiner, x509/OCSP verification) as close to
-    orochi's tested implementation as possible; only what genuinely must
-    change to decouple from orochi-specific dependencies (its Ringlane
-    reactor, Suimyaku mesh) should change. Skip orochi's mesh/E2EE/
-    auth-ceremony files (Tsumugi, secure_channel, ratchet, treekem, sframe,
+    Armor's tested implementation as possible; only what genuinely must
+    change to decouple from Onyx Server-specific dependencies (its Ringlane
+    reactor, Undertow mesh) should change. Skip Onyx Server's mesh/E2EE/
+    auth-ceremony files (Mooring, secure_channel, ratchet, treekem, sframe,
     webauthn, etc.) — not in scope. Preserve KATs/Wycheproof vectors
     alongside adapted code; preserve the crypto invariants (constant-time
     `Secret(T)`, fail-closed DER/OCSP parsing, nonce/seq uniqueness), not
@@ -225,7 +247,7 @@ itself owns.
 
     **Correction to an earlier assumption**: `libop/src/opssl_backend.c`'s
     three-context split (`ssl_ctx`/`ssl_client_ctx`/`ssl_dot_ctx`) is **DEAD
-    CODE for eggdrop** — it's the Ophion/orochi-daemon path; eggdrop calls
+    CODE for eggdrop** — it's the Ophion/Onyx Server path; eggdrop calls
     none of its context-building entry points (`op_setup_ssl_server` etc.,
     zero call sites in `src/`). **eggdrop's real TLS policy lives in
     `src/tls.c`**, ONE global context (`ssl_ctx`, `src/tls.c:55`) shared by
@@ -309,7 +331,7 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] eggdrop-scoped agents authored: `eggdrop-zig-coder` (general
       implement/review/self-gate + agent-author, ~/.claude/agents/) and
       `eggdrop-tls` (Armor TLS port specialist, ~/.claude/agents/) — both
-      imported/adapted from orochi's `zig-coder` and `yoroi-tls`
+      imported/adapted from Onyx Server's `zig-coder` and `armor-tls`
 - [x] `zig/fleet.sh` — Codex-worktree dispatcher, see Workflow section below
 - [x] Step 1b, foundation slice: `secret`/CSPRNG-DRBG/SHA-2+HMAC+HKDF/
       TLS-1.3-key-schedule/AEAD + published KATs, ported to `zig/src/crypto/`,
@@ -318,12 +340,66 @@ transition — it does not yet touch `src/` or `libop/`. Run with:
 - [x] Step 1b, X.509 core slice: bounded fail-closed DER parsing, classical chain-signature verification, validity/path/name-constraint policy, and property/negative-vector coverage, 141/141 crypto tests passing
 - [x] Step 1b, revocation slice: fail-closed OCSP/SCT/CRL parsing, signature/freshness/authorization checks, and KAT/negative-vector coverage, 196/196 crypto tests passing
 - [x] Step 1b, TLS record/resumption slice: checked no-wrap record sequences, caller-buffered AEAD framing, sealed rotating tickets, and replay/negative coverage, 214/214 crypto tests passing
-- [ ] Step 1b, remainder: TLS 1.3/1.2 record+handshake — the actual TLS protocol
-      layer on top of the foundation above (`eggdrop-tls`)
-- [ ] event/reactor core
-- [ ] TOML config loader
-- [ ] Tcl C API bridge
-- [ ] first IRC module ported
+- [x] Step 1b, ArmorTLS full stack merged (`onyx-server` commit `a0fb65cd`,
+      2026-12-14): constant-time `p256_ct`/ECDSA-P256/ECDH-P256, RSA sign/verify,
+      Ed25519/ML-DSA/SLH-DSA, PQ-hybrid KX (`X25519MLKEM768` + `X-Wing`), HPKE/ECH,
+      X.509 + RFC 5280 §6 path building + OCSP/SCT/CRL, TLS 1.3 & TLS 1.2
+      client/server handshakes, record/resumption/kTLS export, PEM/PKCS#8/certfp,
+      Wycheproof + KAT suites, plus `proto/toml.zig` and `substrate/platform.zig`
+      (`zig/src/crypto/`, `zig/src/proto/`, `zig/src/substrate/`, rooted at
+      `zig/src/crypto_root.zig`). Verified in both `Debug` and `ReleaseSafe`:
+      969/972 `test-crypto` tests passing (3 skipped for external `gnutls-cli`/Windows checks) + 5/5 primitives passing.
+- [x] **Phase 2 — Pure-Zig Core Algorithms (`zig/src/core/`)**:
+      `rfc1459.zig`, `cidr.zig`, `match.zig`, `flags.zig`, `misc.zig`,
+      `password.zig` (PBKDF2-SHA256/384/512 + legacy Blowfish ECB/CBC/`+` pass),
+      `timers.zig`, `logging.zig`, `root.zig` — 1:1 C Eggdrop behavioral parity.
+- [x] **Phase 3 — Reactor, Non-Blocking Sockets, ArmorTLS Stream & Async DNS (`zig/src/net/`)**:
+      `reactor.zig` (`io_uring` + `epoll` + `kqueue` + `poll` + thread-safe `wake()`),
+      `socket.zig` (IPv4/IPv6 TCP/UDP, `TCP_NODELAY`, `LineBuffer`, `WriteQueue`,
+      `TrafficStats`), `tls_stream.zig` (ArmorTLS 1.2/1.3 client/server `TlsContext`/
+      `TlsStream` + certfp pinning + live loopback reactor tests), `dns.zig`
+      (RFC 1035 wire codec, `DnsCache`, `/etc/hosts` & `/etc/resolv.conf`,
+      `AsyncResolver`), `root.zig`.
+      Verified (`test-core` + `test-crypto`): Debug `919 pass, 2 skip (921 total)`
+      and ReleaseSafe `919 pass, 2 skip (921 total)` + `zig build` exit 0.
+- [x] **Phase 4 — Storage Engine, UserDB, Channels, Ignores, TOML + Legacy `.conf` & Converter (`zig/src/store/`, `zig/src/config/`)**:
+      `ignores.zig`, `channels.zig` (MaskList CIDR trie + udef + 26 channel flags +
+      chanfile R/W + IRCX), `userdb.zig` (CRUD, best-specificity host/account/certfp
+      lookup, PBKDF2 + legacy Blowfish transparent upgrade, `#4v:` round-trip),
+      `backend.zig` (atomic `FlatFileStore` + pure-Zig crash-safe CRC32 `WalKvStore`
+      with torn-tail recovery & compaction), `conf2toml.zig` (legacy `.conf` → `.toml`
+      converter), `config.zig` (unified `EggConfig` loader tested against real
+      `eggdrop*.toml` and `eggdrop*.conf` files).
+      Verified (`test-core` + `test-crypto`): Debug `934 pass, 2 skip (936 total)`
+      and ReleaseSafe `934 pass, 2 skip (936 total)` + `zig build` exit 0.
+- [x] **Phase 5 — Binds, Pure-Zig Tcl 8.6 Interpreter, Unified `egg_api`, Embedded CPython 3.14 Engine + `tclpython` Cross-Bridge (`zig/src/script/`)**:
+      `binds.zig` (all 66 Eggdrop bind tables, stackable/non-stackable, `flagrecOk`, `wildMatchPer`, `cronMatch`, deferred GC),
+      `egg_api.zig` (all 247 Python/Tcl commands), `tcl.zig` (pure-Zig Tcl 8.6 interpreter + step-budget sandboxing),
+      `tcl_egg.zig` (verified against real `action.fix.tcl`, `dccwhois.tcl`, `alltools.tcl`, `compat.tcl`),
+      `python.zig` + `py_bridge.h` (embedded CPython 3.14 via `b.addTranslateC` + PEP 562 `eggdrop.tcl` bridge), `root.zig`.
+      Verified: `test-script` (`13/13`), `test-python` (`7/7`), `test-core` Debug & ReleaseSafe (`942 pass, 2 skip (944 total)`), `zig build` exit 0.
+- [x] **Phase 6 — IRC / IRCv3 / IRCX / SASL / Twitch Engine (`zig/src/irc/`)**:
+      `parser.zig` (IRCv3 message-tags escaping/parsing + `005` `ISupport`), `sasl.zig` (PLAIN, EXTERNAL, SCRAM-SHA-256/512 w/ `v=` verification, ECDSA-NIST256P-CHALLENGE, ECDH-X25519-CHALLENGE + numeric checks),
+      `queue.zig` (`IrcQueue` 3-tier + `now`, duplicate suppression, `msg-rate` pacing, `out` bind, `BotState` sync + `ModeBatcher`),
+      `client.zig` (`IrcClient` non-blocking Reactor + ArmorTLS, CAP 302 + SASL + registration + PING/stoned, `WHOX`/live channel sync, full Eggdrop/IRCX/Twitch binds + live loopback mock-IRCd integration test), `root.zig`.
+      Verified: `test-irc` (`27/27`), `test-script` (`14/14`), `test-python` (`8/8`), `test-core` Debug & ReleaseSafe (`952 pass, 2 skip (954 total)`), `zig build` exit 0.
+- [x] **Phase 7 — DCC / Partyline / Telnet / Botnet & Userfile Sharing / WebUI (`zig/src/dcc/`, `zig/src/botnet/`, `zig/src/webui/`)**:
+      `dcc/` (`dcc.zig`, `cmds.zig`, `root.zig`: non-blocking TCP + ArmorTLS listeners, Telnet IAC filter + `WILL/WONT ECHO`, flood/timeout guards, PBKDF2/Blowfish login, all built-in dot-commands, `bind dcc`/`chat`/`chon`/`chof`/`chjn`/`chpt`/`filt`),
+      `botnet/` (`protocol.zig`, `share.zig`, `root.zig`: NEAT_BOTNET `1029900+`, ircu base64-int codec, loop detection, `STARTTLS`, full `C_bot[]` routing, `ShareEngine` v2 length-prefixed framing + `#4v:` snapshot + all `C_share[]` deltas + `ResyncBuffer` + live 2-bot loopback test),
+      `webui/` (`webui.zig`, `websetup.zig`, `root.zig`: HTTP/HTTPS REST API, Basic/Bearer auth + 3-strike per-IP 60s block, RFC 6455 WebSocket server, and `--web-setup` HTML form -> valid Eggdrop TOML generator).
+      Verified: `test-dcc` (`22/22`), `test-botnet` (`24/24`), `test-webui` (`23/23`), `test-irc` (`30/30`), `test-script` (`17/17`), `test-python` (`11/11`), `test-core` Debug & ReleaseSafe (`961 pass, 2 skip (963 total)`), `zig build` exit 0.
+- [x] **Phase 8 — All Built-in Eggdrop Modules in Pure Zig + C-ABI Module Compat Layer (`zig/src/mod/`)**:
+      `registry.zig` (`ModuleManager`, `HookBus`, dependency graph, load/unload binds),
+      `core_mods.zig` (`blowfish`, `pbkdf2`, `channels`, `server`, `irc`, `share`, `dns`, `python`, `twitch`, `webui`),
+      `utility_mods.zig` (13 modules: `ctcp`, `console`, `notes`, `seen`, `assoc`, `uptime`, `ident`, `woobie`, `msgcounter`, pure-Zig `flate` gzip `compress`, `transfer`, `filesys` w/ path-traversal guard, `wire`),
+      `compat.zig` (`Function *global` 343-slot C-ABI table, variadic `dprintf`/`putlog`, `mod_malloc`/`free`/`realloc`/`strdup`, `add_builtins` bridge, `notcl_setvar`/`getvar`, `std.DynLib` `.so` `dlopen` loader verified against compiled `test/compat_demo.c`), `root.zig`.
+      Verified: `test-mod` (`24/24`), `test-dcc` (`23/23`), `test-botnet` (`25/25`), `test-webui` (`24/24`), `test-irc` (`31/31`), `test-script` (`29/29`), `test-python` (`23/23`), `test-core` Debug & ReleaseSafe (`963 pass, 3 skip (966 total)`), `zig build` exit 0.
+- [x] **Phase 9 — `zigdrop` Binary + CLI/Daemon/Signal Handling + End-to-End Parity Suite (`zig/src/runtime.zig`, `zig/src/main.zig`)**:
+      `runtime.zig` (`ZigdropRuntime` unified reactor loop wiring Config, FlatFile/WalKV storage, ArmorTLS, Tcl 8.6, optional CPython 3.14, IRC/IRCv3/IRCX/SASL/Twitch, DCC/Partyline/Telnet, Botnet/Share, WebUI, and all 23 Zig modules + C-ABI `.so` loader),
+      `main.zig` (`zigdrop` binary w/ `-h`/`--help`, `-v`/`--version`, `-n`/`-c`/`-t`/`-m`, `-w`/`--web-setup`, `--convert-conf`, `--check-config`, PID file & POSIX `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGPIPE` handlers).
+      Verified: Debug, `-Denable-python=true`, and ReleaseSafe `zigdrop` binaries + CLI smoke tests (`--version`, `--help`, `--convert-conf`, `--check-config` on `.conf`/converted `.toml`/`eggdrop.toml`),
+      `test-e2e` (`23/23`), `test-mod` (`24/24`), `test-dcc` (`23/23`), `test-botnet` (`25/25`), `test-webui` (`24/24`), `test-irc` (`31/31`), `test-script` (`29/29`), `test-python` (`23/23`),
+      `test-core` Debug & ReleaseSafe (`964 pass, 3 skip (967 total)`), `test-crypto` (`969 pass, 3 skip (972 total)`).
 
 ## Workflow (Codex dispatch)
 
@@ -344,7 +420,7 @@ Origin: this script started as a from-scratch guess, then got a second pass
 pulling the load-bearing fixes out of the MATURE multi-repo fleet
 infrastructure already living in `~/.claude/{WORKER_CONTRACT,FLEET_PROTOCOL,
 DEV_PROCESS}.md` and `~/.claude/bin/{fleet.sh,db-fleet.sh}` (built for
-orochi/onyx/darkbear) — this project didn't know that infrastructure existed
+onyx-server/onyx/darkbear) — this project didn't know that infrastructure existed
 until asked to go look. `zig/fleet.sh` stays deliberately smaller than those
 (single repo, one orchestrator, no busy N-worker fleet) but ports:
 
@@ -413,8 +489,8 @@ auto-formats edited `.zig` files with `zig fmt`.
 
 - `eggdrop-zig-coder` — implement/review/self-gate general eggdrop-zig code,
   and author further eggdrop-zig agent files. Does not touch crypto/TLS.
-- `eggdrop-tls` — owns the TLS port from orochi's Armor stack into
-  `zig/src/crypto/`. Reads orochi's `src/crypto/` read-only; never edits it.
+- `eggdrop-tls` — owns the TLS port from Onyx Server's Armor stack into
+  `zig/src/crypto/`. Reads `/home/kain/onyx-server/src/crypto/` read-only; never edits it.
 - `eggdrop-c-reviewer` — read-only reviewer for the live C tree (`src/`,
   `libop/`, `opssl_backend.c`, meson). Fills the gap noted below; consult it
   when a port needs to understand what the C side currently guarantees.

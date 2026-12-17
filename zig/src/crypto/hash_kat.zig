@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Official known-answer tests kept beside Eggdrop's typed hash/HMAC/HKDF port.
+//! Official known-answer tests for the typed hash, HMAC, and HKDF layer.
 //!
 //! Vectors are byte-exact from FIPS 180-4 SHA-2 examples, RFC 4231 HMAC-SHA256,
 //! and RFC 5869 HKDF-SHA256 Appendix A.1.
@@ -42,8 +42,7 @@ test "RFC 5869 HKDF-SHA256 test case 1" {
     const salt = hex("000102030405060708090a0b0c");
     const info = hex("f0f1f2f3f4f5f6f7f8f9");
 
-    var prk = hash.HkdfSha256.extractRaw(&salt, &ikm);
-    defer prk.wipe();
+    const prk = hash.HkdfSha256.extractRaw(&salt, &ikm);
     const prk_actual = prk.declassify();
     const prk_expected = hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
     try std.testing.expectEqualSlices(u8, &prk_expected, &prk_actual);

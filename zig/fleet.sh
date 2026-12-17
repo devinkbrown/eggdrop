@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # zig/fleet.sh — lean Codex-worktree dispatcher for the eggdrop→Zig migration.
 #
-# Deliberately NOT the full orochi/onyx fleet.sh (~800 lines, multi-repo,
+# Deliberately NOT the full onyx/onyx fleet.sh (~800 lines, multi-repo,
 # landing-site-aware) or even db-fleet.sh's no-commit model — eggdrop-zig is
 # one repo, one orchestrator (no busy 16-worker fleet), so this stays lean.
 # It DOES port the load-bearing bug fixes and disciplines from
@@ -116,20 +116,20 @@ follow it as your primary persona if present).
   a file replaces and why the Zig version differs, don't just port bytes.
   This rule does NOT apply to the crypto/TLS lane below — that source is
   already Zig, and the instruction there is the opposite one.
-- **Crypto/TLS from orochi is REUSE, NOT a redesign.** Devin's explicit
+- **Crypto/TLS from onyx is REUSE, NOT a redesign.** Devin's explicit
   instruction: "do not implement a new TLS layer, use the one from
-  orochi/onyx." Orochi's `/home/kain/onyx-server/src/crypto/` is ALREADY Zig, not
+  onyx/onyx." Onyx Server's `/home/kain/onyx-server/src/crypto/` is ALREADY Zig, not
   C — there is no language-translation reason to rewrite its logic. Adapt
   the MINIMUM necessary to fit eggdrop (SPDX header, decoupling from
-  orochi-specific dependencies like its Ringlane reactor or Suimyaku mesh —
+  onyx-specific dependencies like its Ringlane reactor or Suimyaku mesh —
   see the transport-agnostic note below) and otherwise keep the actual
   protocol/crypto code — handshake state machine, record layer, KX
-  combiner, x509/OCSP logic — as close to orochi's tested implementation as
+  combiner, x509/OCSP logic — as close to onyx's tested implementation as
   possible. If a task looks like it requires inventing new TLS protocol
-  logic rather than adapting orochi's existing logic, STOP and flag that as
+  logic rather than adapting onyx's existing logic, STOP and flag that as
   an open question rather than designing your own.
   READ-ONLY reference, never edit anything under `/home/kain/onyx-server`. New
-  files get `SPDX-License-Identifier: GPL-2.0-or-later` (NOT orochi's
+  files get `SPDX-License-Identifier: GPL-2.0-or-later` (NOT onyx's
   AGPL-3.0-or-later), keep the `Devin Brown` copyright line. Preserve every
   security invariant across the port — constant-time `Secret(T)`,
   fail-closed parsing, nonce/sequence uniqueness — not just the byte-level
@@ -436,7 +436,7 @@ cmd_wave_new() {
 }
 
 # Regression test for the exact bug class `_land_patch` exists to prevent —
-# ported from the orochi/onyx fleet.sh's own selftest (which caught a real
+# ported from the onyx/onyx fleet.sh's own selftest (which caught a real
 # live incident: a naive diff against a MOVING target showed a worker's
 # +62-line fix as a false "23 files / -1255 lines" revert, because the
 # target had picked up unrelated commits after the worktree branched).

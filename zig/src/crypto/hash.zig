@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Zig-native hash, HMAC, and HKDF foundation replacing opssl-backed helpers.
+//! Typed hash / HMAC / HKDF primitives (planning/02, "Primitive Layer").
 //!
-//! These wrap `std.crypto` but expose an Eggdrop-native surface where the
+//! These wrap `std.crypto` but expose an Onyx Server-native surface where the
 //! digest of one algorithm cannot be silently substituted for another: each
 //! `Hash(alg)` has a distinct fixed-size `Digest` array type, and HMAC / HKDF
 //! are parameterized by the same algorithm tag so the chain stays type-checked
@@ -19,7 +19,7 @@
 const std = @import("std");
 const Secret = @import("secret.zig").Secret;
 
-/// Supported SHA-2 algorithms for the TLS foundation.
+/// Supported hash algorithms. SHA-2 family only for M0 (planning/02).
 pub const Alg = enum {
     sha256,
     sha384,
@@ -123,9 +123,9 @@ pub fn Hmac(comptime alg: Alg) type {
 
         /// One-shot MAC over `msg` with raw key bytes.
         pub fn create(key: []const u8, msg: []const u8) Tag {
-            var mac = Mac.init(key);
-            mac.update(msg);
-            return mac.final();
+            var out: Tag = undefined;
+            Impl.create(&out, msg, key);
+            return out;
         }
 
         /// One-shot MAC over `msg` with a `Secret`-wrapped key slice.
@@ -151,7 +151,6 @@ pub fn Hmac(comptime alg: Alg) type {
             pub fn final(self: *Mac) Tag {
                 var out: Tag = undefined;
                 self.state.final(&out);
-                secureZero(std.mem.asBytes(&self.state));
                 return out;
             }
         };
@@ -215,6 +214,7 @@ pub fn Hkdf(comptime alg: Alg) type {
             const n = std.math.divCeil(usize, out.len, prk_len) catch return HkdfError.OutputTooLong;
             if (n > 255) return HkdfError.OutputTooLong;
 
+            const prk_bytes = prk.declassify();
             var t: [prk_len]u8 = undefined;
             var t_len: usize = 0; // 0 for T(0) (empty), prk_len afterwards
             var written: usize = 0;
@@ -223,7 +223,7 @@ pub fn Hkdf(comptime alg: Alg) type {
 
             while (written < out.len) : (block += 1) {
                 const counter: u8 = @intCast(block + 1); // RFC counter starts at 1
-                var mac = Mac.init(prk.expose());
+                var mac = Mac.init(&prk_bytes);
                 if (t_len != 0) mac.update(t[0..t_len]);
                 mac.update(info);
                 mac.update(&[_]u8{counter});
@@ -434,8 +434,7 @@ test "HKDF-SHA256 KAT (RFC 5869 Appendix A.1)" {
     const info = hex("f0f1f2f3f4f5f6f7f8f9");
 
     const ikm = Secret([]const u8).init(&ikm_bytes);
-    var prk = HkdfSha256.extract(&salt, &ikm);
-    defer prk.wipe();
+    const prk = HkdfSha256.extract(&salt, &ikm);
 
     try std.testing.expectEqualSlices(
         u8,
@@ -456,8 +455,7 @@ test "HKDF-SHA256 KAT (RFC 5869 Appendix A.1)" {
 test "HKDF-SHA256 with empty salt/info (RFC 5869 Appendix A.3)" {
     const ikm_bytes = @as([22]u8, @splat(0x0b));
     const ikm = Secret([]const u8).init(&ikm_bytes);
-    var prk = HkdfSha256.extract("", &ikm);
-    defer prk.wipe();
+    const prk = HkdfSha256.extract("", &ikm);
 
     try std.testing.expectEqualSlices(
         u8,
@@ -476,8 +474,7 @@ test "HKDF-SHA256 with empty salt/info (RFC 5869 Appendix A.3)" {
 }
 
 test "HKDF expand rejects oversized output" {
-    var prk = HkdfSha256.Prk.init(@as([32]u8, @splat(0)));
-    defer prk.wipe();
+    const prk = HkdfSha256.Prk.init(@as([32]u8, @splat(0)));
     var big: [256 * 32 + 1]u8 = undefined;
     try std.testing.expectError(HkdfError.OutputTooLong, HkdfSha256.expand(&prk, "", &big));
 }
@@ -488,8 +485,7 @@ test "HKDF-Expand-Label produces stable TLS 1.3 derived secret shape" {
     // early_secret = HKDF-Extract(salt=0, IKM=0^HashLen)
     const zeros = @as([32]u8, @splat(0));
     const ikm = Secret([]const u8).init(&zeros);
-    var early = HkdfSha256.extract("", &ikm);
-    defer early.wipe();
+    const early = HkdfSha256.extract("", &ikm);
 
     // empty_hash = SHA256("")
     const empty_hash = Sha256.hash("");

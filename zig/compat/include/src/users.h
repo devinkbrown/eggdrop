@@ -1,0 +1,1 @@
+#include "../eggdrop/compat.h"

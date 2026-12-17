@@ -1,66 +1,42 @@
-# CVS default ignores begin
+# Editor / VCS / Temp
 tags
 TAGS
-.make.state
-.nse_depinfo
 *~
 #*
 .#*
-,*
-_$*
-*$
 *.old
 *.bak
-*.BAK
 *.orig
 *.rej
-.del-*
-*.a
-*.olb
-*.o
-*.obj
-*.so
-*.exe
-*.Z
-*.elc
-*.ln
-core
-# CVS default ignores end
-autom4te.cache
-Makefile
-.modules
-.known_modules
-/config.h
-/eggint.h
-/lush.h
-config.log
-config.status
-config.cache
-eggdrop
-EGGMOD.stamp
-mod.xlibs
-__pycache__
+__pycache__/
 .clangd
-
-# Meson build directories and local tooling cache
 /.cache/
-/build/
-/build_*/
-/builddir/
-/builddir-*/
 
-# Local bot runtime state generated while testing
+# Zigdrop build & cache outputs
+/zig/.zig-cache/
+/zig/zig-out/
+*.so
+*.o
+*.a
+
+# Local bot runtime & storage state
 /*.chan
 /*.chan~*
 /*.log
 /*.mdb
 /*.mdb-lock
+/*.wal
+/*.wal.tmp
 /*.pid
 /*.user
 /*.user~*
+/*.notes
 /eggdrop.crt
 /eggdrop.key
 /logs/*.log
+/klines
+/.badwords.dat
+/LamestBot.listmode
 
-# Claude Code IDE state
+# IDE / worktrees
 /.claude/worktrees/

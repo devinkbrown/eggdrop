@@ -1,50 +1,45 @@
-name: CI
+name: Zigdrop CI
 
 on:
   push:
-    branches: ['**']
+    branches: [ master, main ]
   pull_request:
-    branches: ['**']
+    branches: [ master, main ]
 
 jobs:
-  build-linux:
-    name: Build (Linux)
+  build-and-test:
+    name: Zigdrop Build & Parity Suites (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y meson ninja-build libssl-dev tcl-dev liburing-dev
-
-      - name: Build with Meson
-        run: meson setup build_ci --wrap-mode=nodownload && meson compile -C build_ci
-
-  build-macos:
-    name: Build (macOS)
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: brew install meson ninja openssl@3 tcl-tk
-
-      - name: Set up Homebrew pkg-config paths
+      - name: Install Zig 0.17.0 & optional Python 3.14 headers
         run: |
-          BREW=$(brew --prefix)
-          echo "PKG_CONFIG_PATH=${BREW}/opt/openssl@3/lib/pkgconfig:${BREW}/opt/tcl-tk/lib/pkgconfig" >> $GITHUB_ENV
-          echo "LDFLAGS=-L${BREW}/opt/openssl@3/lib -L${BREW}/opt/tcl-tk/lib" >> $GITHUB_ENV
-          echo "CPPFLAGS=-I${BREW}/opt/openssl@3/include -I${BREW}/opt/tcl-tk/include" >> $GITHUB_ENV
-          # Meson reads CFLAGS (not CPPFLAGS) for compiler include paths used in
-          # feature-probe tests (cc.has_header, cc.has_function, etc.).
-          echo "CFLAGS=-I${BREW}/opt/openssl@3/include -I${BREW}/opt/tcl-tk/include" >> $GITHUB_ENV
+          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          tar -xf zig.tar.xz
+          sudo mv zig-x86_64-linux-0.17.0 /usr/local/zig
+          echo "/usr/local/zig" >> "$GITHUB_PATH"
 
-      - name: Build with Meson
+      - name: Build zigdrop & C-ABI compatibility modules
+        working-directory: zig
         run: |
-          meson setup build_ci --wrap-mode=nodownload 2>&1
-          meson compile -C build_ci 2>&1 | tee /tmp/build.log; BUILD_EXIT=${PIPESTATUS[0]}
-          if [ "$BUILD_EXIT" -ne 0 ]; then
-            echo "=== Build failed — last 300 lines of output ==="
-            tail -300 /tmp/build.log
-          fi
-          exit "$BUILD_EXIT"
+          zig build --summary all
+          zig build modules --summary all
+
+      - name: Validate repository configs
+        run: |
+          for cfg in eggdrop.toml eggdrop-basic.toml eggdrop-libera-perf.toml eggdrop.conf eggdrop-basic.conf; do
+            ./zig/zig-out/bin/zigdrop --check-config "$cfg"
+          done
+
+      - name: Run Zigdrop parity & subsystem tests
+        working-directory: zig
+        run: |
+          zig build test-script --summary all
+          zig build test-irc --summary all
+          zig build test-dcc --summary all
+          zig build test-botnet --summary all
+          zig build test-webui --summary all
+          zig build test-mod --summary all
+          zig build test-e2e --summary all
+          zig build test-core --summary all

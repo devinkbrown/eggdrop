@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Zig-native secret ownership seam for Eggdrop's replacement of opssl helpers.
+//! Zeroizing secret wrappers for byte material that should not leak through logs.
 //!
 //! `Secret(N)` keeps fixed-size sensitive bytes behind an explicit `expose`
 //! method, compares them without data-dependent early exits, and always formats
-//! as redacted text. Callers pair owned values with `defer secret.wipe()`;
-//! `SecretSlice` provides the same discipline for allocator-owned runtime-length
-//! bytes and wipes its allocation on `deinit`, making cleanup explicit in Zig.
+//! as redacted text. `SecretSlice` provides the same discipline for
+//! allocator-owned runtime-length bytes and wipes its allocation on `deinit`.
 
 const std = @import("std");
 
@@ -42,11 +41,6 @@ pub fn Secret(comptime spec: anytype) type {
             }
         }
 
-        /// Scope-cleanup spelling for callers that prefer `defer secret.deinit()`.
-        pub fn deinit(self: *Self) void {
-            self.wipe();
-        }
-
         pub fn expose(self: *const Self) []const u8 {
             // Slice self.value IN PLACE — never via a by-value helper, which would
             // return a slice into a temporary copy (dangling after return).
@@ -64,7 +58,7 @@ pub fn Secret(comptime spec: anytype) type {
             return self.value;
         }
 
-        pub fn format(_: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        pub fn format(_: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll(redacted);
         }
     };
@@ -98,7 +92,7 @@ pub const SecretSlice = struct {
         return self.bytes;
     }
 
-    pub fn format(_: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn format(_: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll(redacted);
     }
 };
@@ -108,6 +102,22 @@ fn secretValueType(comptime spec: anytype) type {
         comptime_int => [spec]u8,
         type => spec,
         else => @compileError("Secret expects a byte count or byte container type"),
+    };
+}
+
+fn bytesView(comptime T: type, value: T) []const u8 {
+    return switch (@typeInfo(T)) {
+        .array => |array| blk: {
+            if (array.child != u8) @compileError("Secret array child type must be u8");
+            break :blk value[0..];
+        },
+        .pointer => |ptr| blk: {
+            if (ptr.size != .slice or ptr.child != u8) {
+                @compileError("Secret pointer type must be a u8 slice");
+            }
+            break :blk value;
+        },
+        else => @compileError("Secret value must be a byte array or byte slice"),
     };
 }
 

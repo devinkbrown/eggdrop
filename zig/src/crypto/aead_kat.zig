@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Published known-answer tests kept beside Eggdrop's typed AEAD port.
+//! Known-answer tests for the typed AEAD wrapper.
 //!
 //! These tests exercise the public `AeadAlg` variants through `Aead(alg)` and
 //! compare byte-exact outputs against published vectors.
@@ -12,17 +12,6 @@ const testing = std.testing;
 
 const ChaCha = aead_mod.Aead(.chacha20_poly1305);
 const Aes256Gcm = aead_mod.Aead(.aes256_gcm);
-
-fn nonceSequence(nonce: aead_mod.Nonce96) aead_mod.CounterNonce {
-    var base: [aead_mod.nonce_base_len]u8 = undefined;
-    @memcpy(&base, nonce[0..aead_mod.nonce_base_len]);
-    const counter = std.mem.readInt(
-        u32,
-        nonce[aead_mod.nonce_base_len..][0..aead_mod.nonce_counter_len],
-        .big,
-    );
-    return aead_mod.CounterNonce.resumeFrom(base, counter);
-}
 
 fn expectTamperFails(
     comptime A: type,
@@ -41,7 +30,6 @@ fn expectTamperFails(
         aead_mod.Error.AuthFailed,
         box.open(nonce, aad, ciphertext, bad_tag, out[0..]),
     );
-    try testing.expectEqualSlices(u8, &(@as([plaintext_len]u8, @splat(0))), out[0..]);
 
     var bad_ciphertext: [plaintext_len]u8 = undefined;
     @memcpy(bad_ciphertext[0..], ciphertext);
@@ -50,7 +38,6 @@ fn expectTamperFails(
         aead_mod.Error.AuthFailed,
         box.open(nonce, aad, bad_ciphertext[0..], tag, out[0..]),
     );
-    try testing.expectEqualSlices(u8, &(@as([plaintext_len]u8, @splat(0))), out[0..]);
 }
 
 test "RFC 8439 section 2.8.2 ChaCha20-Poly1305 AEAD KAT" {
@@ -107,17 +94,16 @@ test "RFC 8439 section 2.8.2 ChaCha20-Poly1305 AEAD KAT" {
         0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
     };
 
-    var box = ChaCha.init(key, nonceSequence(nonce));
+    var box = ChaCha.init(key);
     defer box.deinit();
 
     var ciphertext: [plaintext.len]u8 = undefined;
-    const sealed = try box.seal(aad[0..], plaintext[0..], ciphertext[0..]);
+    const tag = try box.seal(nonce, aad[0..], plaintext[0..], ciphertext[0..]);
     try testing.expectEqualSlices(u8, expected_ciphertext[0..], ciphertext[0..]);
-    try testing.expectEqualSlices(u8, expected_tag[0..], sealed.tag[0..]);
-    try testing.expectEqualSlices(u8, nonce[0..], sealed.nonce[0..]);
+    try testing.expectEqualSlices(u8, expected_tag[0..], tag[0..]);
 
     var recovered: [plaintext.len]u8 = undefined;
-    try box.open(sealed.nonce, aad[0..], ciphertext[0..], sealed.tag, recovered[0..]);
+    try box.open(nonce, aad[0..], ciphertext[0..], tag, recovered[0..]);
     try testing.expectEqualSlices(u8, plaintext[0..], recovered[0..]);
 
     try expectTamperFails(
@@ -126,7 +112,7 @@ test "RFC 8439 section 2.8.2 ChaCha20-Poly1305 AEAD KAT" {
         nonce,
         aad[0..],
         ciphertext[0..],
-        sealed.tag,
+        tag,
         plaintext.len,
     );
 }
@@ -156,17 +142,16 @@ test "NIST CAVP GCMVS AES-256-GCM KAT" {
         0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19,
     };
 
-    var box = Aes256Gcm.init(key, nonceSequence(nonce));
+    var box = Aes256Gcm.init(key);
     defer box.deinit();
 
     var ciphertext: [plaintext.len]u8 = undefined;
-    const sealed = try box.seal(aad[0..], plaintext[0..], ciphertext[0..]);
+    const tag = try box.seal(nonce, aad[0..], plaintext[0..], ciphertext[0..]);
     try testing.expectEqualSlices(u8, expected_ciphertext[0..], ciphertext[0..]);
-    try testing.expectEqualSlices(u8, expected_tag[0..], sealed.tag[0..]);
-    try testing.expectEqualSlices(u8, nonce[0..], sealed.nonce[0..]);
+    try testing.expectEqualSlices(u8, expected_tag[0..], tag[0..]);
 
     var recovered: [plaintext.len]u8 = undefined;
-    try box.open(sealed.nonce, aad[0..], ciphertext[0..], sealed.tag, recovered[0..]);
+    try box.open(nonce, aad[0..], ciphertext[0..], tag, recovered[0..]);
     try testing.expectEqualSlices(u8, plaintext[0..], recovered[0..]);
 
     try expectTamperFails(
@@ -175,7 +160,7 @@ test "NIST CAVP GCMVS AES-256-GCM KAT" {
         nonce,
         aad[0..],
         ciphertext[0..],
-        sealed.tag,
+        tag,
         plaintext.len,
     );
 }

@@ -1,31 +1,39 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! TLS key exchange for Eggdrop's pure-Zig replacement of opssl.
+//! MOORING/TLS key exchange and key schedule.
 //!
-//! This adapts Yoroi's X25519 and ML-KEM-768 key material to the
-//! transport-independent TLS X25519MLKEM768 named group. Unlike Orochi's
-//! Tsumugi-specific helper, TLS does not apply a private combiner here: the
-//! 64-byte input to the TLS key schedule is exactly
-//! ML-KEM shared secret || X25519 shared secret. Keeping that ordering in one
-//! named function prevents a later handshake port from silently reversing it.
+//! Zig 0.16 std was checked at `/usr/lib/zig/std/crypto`: ML-KEM is present
+//! as `std.crypto.kem.ml_kem.MLKem768`, so this file implements the real
+//! X25519 || ML-KEM-768 hybrid path. The hybrid combiner used here is Onyx Server's
+//! MOORING v2 HMAC-based KDF: `HMAC(label, x25519_ss || mlkem_ss || transcript)`.
+//! No ML-KEM code is hand-rolled.
 const std = @import("std");
-const random = @import("random.zig");
+const hash = @import("hash.zig");
 const Secret = @import("secret.zig").Secret;
+const zig_compat = @import("zig_compat.zig");
 
 const StdX25519 = std.crypto.dh.X25519;
 const MlKem768 = std.crypto.kem.ml_kem.MLKem768;
+const HmacSha256 = hash.HmacSha256;
+const HkdfSha256 = hash.HkdfSha256;
 
-pub const PublicKey = [StdX25519.public_length]u8;
-pub const SecretKey = Secret([StdX25519.secret_length]u8);
-pub const SharedSecret = Secret([StdX25519.shared_length]u8);
+pub const PublicKey = [32]u8;
+pub const SecretKey = Secret([32]u8);
+pub const SharedSecret = Secret([32]u8);
+pub const RootKey = Secret([32]u8);
+pub const ChainKey = Secret([32]u8);
 
 pub const KeyExchangeError = error{
     LowOrderPoint,
 };
 
-/// X25519 key exchange with the all-zero shared-secret rejection required by
-/// RFC 8446 and the X25519MLKEM768 specification.
+pub const Role = enum {
+    initiator,
+    responder,
+};
+
+/// X25519 key exchange wrapper with MOORING's low-order shared-secret rejection.
 pub const X25519Kx = struct {
     pub const public_len = StdX25519.public_length;
     pub const secret_len = StdX25519.secret_length;
@@ -41,25 +49,16 @@ pub const X25519Kx = struct {
         }
     };
 
-    /// Generate an ephemeral key pair from Eggdrop's fork-aware DRBG.
-    pub fn generate(rng: *random.Drbg) !KeyPair {
-        var seed = Secret([seed_len]u8).init(@splat(0));
-        defer seed.wipe();
-        try rng.fillSecret(&seed);
-        return generateFromSeed(&seed.value);
+    pub fn generate(io: std.Io) KeyPair {
+        const kp = StdX25519.KeyPair.generate(io);
+        return .{
+            .public_key = kp.public_key,
+            .secret_key = SecretKey.init(kp.secret_key),
+        };
     }
 
-    pub fn generateDeterministic(seed_input: [seed_len]u8) !KeyPair {
-        var seed = seed_input;
-        defer secureZero(&seed);
-        return generateFromSeed(&seed);
-    }
-
-    fn generateFromSeed(seed: *const [seed_len]u8) !KeyPair {
-        var seed_copy = seed.*;
-        defer secureZero(&seed_copy);
-        var kp = try StdX25519.KeyPair.generateDeterministic(seed_copy);
-        defer secureZero(&kp.secret_key);
+    pub fn generateDeterministic(seed: [seed_len]u8) !KeyPair {
+        const kp = try zig_compat.x25519GenerateDeterministic(seed);
         return .{
             .public_key = kp.public_key,
             .secret_key = SecretKey.init(kp.secret_key),
@@ -70,20 +69,17 @@ pub const X25519Kx = struct {
         var sk = secret_key.declassify();
         defer secureZero(&sk);
 
-        var raw = StdX25519.scalarmult(sk, peer_public_key) catch return error.LowOrderPoint;
-        defer secureZero(&raw);
-        try rejectAllZero(&raw);
+        const raw = StdX25519.scalarmult(sk, peer_public_key) catch return error.LowOrderPoint;
+        try rejectAllZero(raw);
         return SharedSecret.init(raw);
     }
 };
 
-/// TLS 1.3 X25519MLKEM768 key exchange (named group 0x11ec).
+/// X25519 plus ML-KEM-768 hybrid key exchange.
 ///
-/// The client share is ML-KEM encapsulation key || X25519 public key; the
-/// server share is ML-KEM ciphertext || X25519 public key; and the key-schedule
-/// input is ML-KEM shared secret || X25519 shared secret. These orders are
-/// historical, group-specific wire requirements rather than interchangeable
-/// implementation choices.
+/// The first flight advertises `PublicShare`. The peer replies with
+/// `EncapsulatedShare`, and both sides combine the X25519 and ML-KEM shared
+/// secrets with the public transcript bytes.
 pub const HybridKx = struct {
     pub const MlKem = MlKem768;
     pub const mlkem_public_len = MlKem.PublicKey.encoded_length;
@@ -92,9 +88,6 @@ pub const HybridKx = struct {
     pub const mlkem_shared_len = MlKem.shared_length;
     pub const seed_len = X25519Kx.seed_len + MlKem.seed_length;
     pub const encaps_seed_len = MlKem.encaps_seed_length;
-    pub const shared_len = mlkem_shared_len + X25519Kx.shared_len;
-
-    pub const TlsSharedSecret = Secret([shared_len]u8);
 
     pub const KeyPair = struct {
         x25519: X25519Kx.KeyPair,
@@ -102,8 +95,8 @@ pub const HybridKx = struct {
 
         pub fn publicShare(self: *const KeyPair) PublicShare {
             return .{
-                .mlkem_public_key = self.mlkem.public_key.toBytes(),
                 .x25519_public_key = self.x25519.public_key,
+                .mlkem_public_key = self.mlkem.public_key.toBytes(),
             };
         }
 
@@ -114,135 +107,210 @@ pub const HybridKx = struct {
     };
 
     pub const PublicShare = struct {
-        mlkem_public_key: [mlkem_public_len]u8,
         x25519_public_key: PublicKey,
+        mlkem_public_key: [mlkem_public_len]u8,
     };
 
     pub const EncapsulatedShare = struct {
-        mlkem_ciphertext: [mlkem_ciphertext_len]u8,
         x25519_public_key: PublicKey,
+        mlkem_ciphertext: [mlkem_ciphertext_len]u8,
     };
 
     pub const Encapsulation = struct {
         share: EncapsulatedShare,
-        shared_secret: TlsSharedSecret,
+        shared_secret: SharedSecret,
 
         pub fn wipe(self: *Encapsulation) void {
             self.shared_secret.wipe();
         }
     };
 
-    /// Generate both client-share components from Eggdrop's DRBG.
-    pub fn generate(rng: *random.Drbg) !KeyPair {
-        var seed = Secret([seed_len]u8).init(@splat(0));
-        defer seed.wipe();
-        try rng.fillSecret(&seed);
-        return generateFromSeed(&seed.value);
-    }
-
-    pub fn generateDeterministic(seed_input: [seed_len]u8) !KeyPair {
-        var seed = seed_input;
-        defer secureZero(&seed);
-        return generateFromSeed(&seed);
-    }
-
-    fn generateFromSeed(seed: *const [seed_len]u8) !KeyPair {
-        comptime {
-            if (seed_len != X25519Kx.seed_len + MlKem.seed_length) {
-                @compileError("HybridKx deterministic seed layout must be X25519 seed || ML-KEM seed");
-            }
-        }
-
-        var x25519_seed = seed[0..X25519Kx.seed_len].*;
-        defer secureZero(&x25519_seed);
-        var mlkem_seed = seed[X25519Kx.seed_len..].*;
-        defer secureZero(&mlkem_seed);
-
-        var x25519 = try X25519Kx.generateDeterministic(x25519_seed);
-        defer x25519.wipe();
-        var mlkem = try MlKem.KeyPair.generateDeterministic(mlkem_seed);
-        defer secureZero(&mlkem.secret_key);
+    pub fn generate(io: std.Io) KeyPair {
         return .{
-            .x25519 = x25519,
-            .mlkem = mlkem,
+            .x25519 = X25519Kx.generate(io),
+            .mlkem = MlKem.KeyPair.generate(io),
         };
     }
 
-    /// Server-side encapsulation against the client's hybrid public share.
+    pub fn generateDeterministic(seed: [seed_len]u8) !KeyPair {
+        comptime {
+            if (seed_len != X25519Kx.seed_len + MlKem.seed_length)
+                @compileError("HybridKx deterministic seed layout must be X25519 seed || ML-KEM seed");
+        }
+        return .{
+            .x25519 = try X25519Kx.generateDeterministic(seed[0..X25519Kx.seed_len].*),
+            .mlkem = try MlKem.KeyPair.generateDeterministic(seed[X25519Kx.seed_len..].*),
+        };
+    }
+
     pub fn encapsulate(
         local_x25519: *const X25519Kx.KeyPair,
         peer: PublicShare,
-        rng: *random.Drbg,
+        transcript: []const u8,
+        io: std.Io,
     ) !Encapsulation {
-        var seed = Secret([encaps_seed_len]u8).init(@splat(0));
-        defer seed.wipe();
-        try rng.fillSecret(&seed);
-        return encapsulateDeterministic(local_x25519, peer, &seed.value);
+        const pk = try MlKem.PublicKey.fromBytes(&peer.mlkem_public_key);
+        var pq = pk.encaps(io);
+        defer secureZero(&pq.shared_secret);
+        return finishEncapsulation(local_x25519, peer.x25519_public_key, transcript, pq);
     }
 
     pub fn encapsulateDeterministic(
         local_x25519: *const X25519Kx.KeyPair,
         peer: PublicShare,
+        transcript: []const u8,
         seed: *const [encaps_seed_len]u8,
     ) !Encapsulation {
         const pk = try MlKem.PublicKey.fromBytes(&peer.mlkem_public_key);
         var pq = pk.encapsDeterministic(seed);
         defer secureZero(&pq.shared_secret);
-
-        var x_ss = try X25519Kx.sharedSecret(&local_x25519.secret_key, peer.x25519_public_key);
-        defer x_ss.wipe();
-
-        return .{
-            .share = .{
-                .mlkem_ciphertext = pq.ciphertext,
-                .x25519_public_key = local_x25519.public_key,
-            },
-            .shared_secret = combineMlKemFirst(&pq.shared_secret, &x_ss),
-        };
+        return finishEncapsulation(local_x25519, peer.x25519_public_key, transcript, pq);
     }
 
-    /// Client-side decapsulation of the server's hybrid share.
-    pub fn decapsulate(local: *const KeyPair, peer: EncapsulatedShare) !TlsSharedSecret {
-        var pq_ss = try local.mlkem.secret_key.decaps(&peer.mlkem_ciphertext);
-        defer secureZero(&pq_ss);
-
+    pub fn decapsulate(
+        local: *const KeyPair,
+        peer: EncapsulatedShare,
+        transcript: []const u8,
+    ) !SharedSecret {
         var x_ss = try X25519Kx.sharedSecret(&local.x25519.secret_key, peer.x25519_public_key);
         defer x_ss.wipe();
 
-        return combineMlKemFirst(&pq_ss, &x_ss);
+        var pq_raw = try local.mlkem.secret_key.decaps(&peer.mlkem_ciphertext);
+        defer secureZero(&pq_raw);
+        var pq_ss = SharedSecret.init(pq_raw);
+        defer pq_ss.wipe();
+
+        return extractHybrid("onyx-mooring-v2 hybrid-kx", &x_ss, &pq_ss, transcript);
     }
 
-    /// Build the exact 64-byte TLS key-schedule input required by
-    /// X25519MLKEM768: ML-KEM first, then X25519, with no extra KDF.
-    pub fn combineMlKemFirst(
-        mlkem_shared_secret: *const [mlkem_shared_len]u8,
-        x25519_shared_secret: *const SharedSecret,
-    ) TlsSharedSecret {
-        comptime {
-            if (mlkem_shared_len != 32 or X25519Kx.shared_len != 32 or shared_len != 64) {
-                @compileError("X25519MLKEM768 shared-secret layout changed");
-            }
-        }
+    fn finishEncapsulation(
+        local_x25519: *const X25519Kx.KeyPair,
+        peer_x25519_public_key: PublicKey,
+        transcript: []const u8,
+        pq: MlKem.EncapsulatedSecret,
+    ) !Encapsulation {
+        var x_ss = try X25519Kx.sharedSecret(&local_x25519.secret_key, peer_x25519_public_key);
+        defer x_ss.wipe();
+        var pq_ss = SharedSecret.init(pq.shared_secret);
+        defer pq_ss.wipe();
 
-        var out: [shared_len]u8 = undefined;
-        defer secureZero(&out);
-        @memcpy(out[0..mlkem_shared_len], mlkem_shared_secret);
-
-        var x_bytes = x25519_shared_secret.declassify();
-        defer secureZero(&x_bytes);
-        @memcpy(out[mlkem_shared_len..], &x_bytes);
-        return TlsSharedSecret.init(out);
+        return .{
+            .share = .{
+                .x25519_public_key = local_x25519.public_key,
+                .mlkem_ciphertext = pq.ciphertext,
+            },
+            .shared_secret = extractHybrid("onyx-mooring-v2 hybrid-kx", &x_ss, &pq_ss, transcript),
+        };
     }
 };
 
-fn rejectAllZero(bytes: *const [StdX25519.shared_length]u8) KeyExchangeError!void {
+/// MOORING/TLS root and directional chain keys derived from a shared secret.
+pub const KeySchedule = struct {
+    root: RootKey,
+    send_chain: ChainKey,
+    recv_chain: ChainKey,
+
+    pub fn wipe(self: *KeySchedule) void {
+        self.root.wipe();
+        self.send_chain.wipe();
+        self.recv_chain.wipe();
+    }
+
+    pub fn deriveMooringV2(
+        role: Role,
+        shared_secret: *const SharedSecret,
+        transcript: []const u8,
+    ) !KeySchedule {
+        return derive("onyx-mooring-v2", role, shared_secret, transcript);
+    }
+
+    pub fn derive(
+        comptime domain: []const u8,
+        role: Role,
+        shared_secret: *const SharedSecret,
+        transcript: []const u8,
+    ) !KeySchedule {
+        const root_label = domain ++ " key-schedule root";
+        var root = extractWithTranscript(root_label, shared_secret, transcript);
+        errdefer root.wipe();
+
+        var initiator_to_responder: [32]u8 = undefined;
+        errdefer secureZero(&initiator_to_responder);
+        try HkdfSha256.expand(&root, domain ++ " chain initiator-to-responder", &initiator_to_responder);
+
+        var responder_to_initiator: [32]u8 = undefined;
+        errdefer secureZero(&responder_to_initiator);
+        try HkdfSha256.expand(&root, domain ++ " chain responder-to-initiator", &responder_to_initiator);
+
+        const send = switch (role) {
+            .initiator => initiator_to_responder,
+            .responder => responder_to_initiator,
+        };
+        const recv = switch (role) {
+            .initiator => responder_to_initiator,
+            .responder => initiator_to_responder,
+        };
+
+        secureZero(&initiator_to_responder);
+        secureZero(&responder_to_initiator);
+
+        return .{
+            .root = root,
+            .send_chain = ChainKey.init(send),
+            .recv_chain = ChainKey.init(recv),
+        };
+    }
+};
+
+fn extractHybrid(
+    comptime label: []const u8,
+    x25519_ss: *const SharedSecret,
+    mlkem_ss: *const SharedSecret,
+    transcript: []const u8,
+) SharedSecret {
+    var mac = HmacSha256.init(label);
+
+    var x = x25519_ss.declassify();
+    defer secureZero(&x);
+    mac.update(&x);
+
+    var pq = mlkem_ss.declassify();
+    defer secureZero(&pq);
+    mac.update(&pq);
+
+    mac.update(transcript);
+    return SharedSecret.init(mac.final());
+}
+
+fn extractWithTranscript(
+    comptime label: []const u8,
+    secret: *const SharedSecret,
+    transcript: []const u8,
+) RootKey {
+    var mac = HmacSha256.init(label);
+
+    var bytes = secret.declassify();
+    defer secureZero(&bytes);
+    mac.update(&bytes);
+
+    mac.update(transcript);
+    return RootKey.init(mac.final());
+}
+
+fn rejectAllZero(bytes: [32]u8) KeyExchangeError!void {
     var acc: u8 = 0;
-    for (bytes) |byte| acc |= byte;
+    for (bytes) |b| {
+        acc |= b;
+    }
     if (acc == 0) return error.LowOrderPoint;
 }
 
 fn secureZero(value: anytype) void {
-    std.crypto.secureZero(u8, std.mem.asBytes(value));
+    const bytes = std.mem.asBytes(value);
+    for (bytes) |*b| {
+        const vp: *volatile u8 = @ptrCast(b);
+        vp.* = 0;
+    }
 }
 
 fn hex(comptime s: []const u8) [s.len / 2]u8 {
@@ -262,7 +330,7 @@ test "X25519 ECDH agreement" {
     var bob_ss = try X25519Kx.sharedSecret(&bob.secret_key, alice.public_key);
     defer bob_ss.wipe();
 
-    try std.testing.expect(alice_ss.constantTimeEql(&bob_ss));
+    try std.testing.expectEqualSlices(u8, &alice_ss.declassify(), &bob_ss.declassify());
 }
 
 test "X25519 all-zero shared secret is rejected" {
@@ -271,8 +339,66 @@ test "X25519 all-zero shared secret is rejected" {
 
     try std.testing.expectError(
         error.LowOrderPoint,
-        X25519Kx.sharedSecret(&alice.secret_key, @as(PublicKey, @splat(0))),
+        X25519Kx.sharedSecret(&alice.secret_key, @as([32]u8, @splat(0))),
     );
+}
+
+test "HybridKx X25519 plus ML-KEM-768 agreement" {
+    var responder_seed: [HybridKx.seed_len]u8 = undefined;
+    @memset(&responder_seed, 0x42);
+    var responder = try HybridKx.generateDeterministic(responder_seed);
+    defer responder.wipe();
+
+    var initiator_x = try X25519Kx.generateDeterministic(hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"));
+    defer initiator_x.wipe();
+
+    const transcript = "undertow-auth-v2 transcript bytes";
+    var enc_seed: [HybridKx.encaps_seed_len]u8 = undefined;
+    @memset(&enc_seed, 0x43);
+
+    var enc = try HybridKx.encapsulateDeterministic(
+        &initiator_x,
+        responder.publicShare(),
+        transcript,
+        &enc_seed,
+    );
+    defer enc.wipe();
+
+    var responder_ss = try HybridKx.decapsulate(&responder, enc.share, transcript);
+    defer responder_ss.wipe();
+
+    try std.testing.expectEqualSlices(
+        u8,
+        &enc.shared_secret.declassify(),
+        &responder_ss.declassify(),
+    );
+}
+
+test "key-schedule determinism" {
+    var shared = SharedSecret.init(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
+    defer shared.wipe();
+
+    var a = try KeySchedule.deriveMooringV2(.initiator, &shared, "transcript");
+    defer a.wipe();
+    var b = try KeySchedule.deriveMooringV2(.initiator, &shared, "transcript");
+    defer b.wipe();
+
+    try std.testing.expectEqualSlices(u8, &a.root.declassify(), &b.root.declassify());
+    try std.testing.expectEqualSlices(u8, &a.send_chain.declassify(), &b.send_chain.declassify());
+    try std.testing.expectEqualSlices(u8, &a.recv_chain.declassify(), &b.recv_chain.declassify());
+}
+
+test "key-schedule domain separation" {
+    var shared = SharedSecret.init(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
+    defer shared.wipe();
+
+    var mooring = try KeySchedule.derive("onyx-mooring-v2", .initiator, &shared, "transcript");
+    defer mooring.wipe();
+    var tls = try KeySchedule.derive("onyx-tls13-v1", .initiator, &shared, "transcript");
+    defer tls.wipe();
+
+    try std.testing.expect(!std.mem.eql(u8, &mooring.root.declassify(), &tls.root.declassify()));
+    try std.testing.expect(!std.mem.eql(u8, &mooring.send_chain.declassify(), &tls.send_chain.declassify()));
 }
 
 test {

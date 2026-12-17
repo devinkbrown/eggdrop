@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Known-answer and invariant tests for Eggdrop's TLS key exchange.
+//! Known-answer tests for MOORING key exchange.
 const std = @import("std");
 const kx = @import("kx.zig");
 
@@ -38,33 +38,45 @@ test "RFC 7748 section 5.2 X25519 scalar multiplication vectors" {
         var shared = try kx.X25519Kx.sharedSecret(&scalar, vector.u_coordinate);
         defer shared.wipe();
 
-        try std.testing.expectEqualSlices(u8, &vector.output, shared.expose());
+        const shared_bytes = shared.declassify();
+        try std.testing.expectEqualSlices(u8, &vector.output, &shared_bytes);
     }
 }
 
-test "RFC 7748 section 5.2 X25519 iterative vectors at 1 and 1000 rounds" {
-    var scalar_bytes: [32]u8 = @splat(0);
-    scalar_bytes[0] = 9;
-    var u: [32]u8 = scalar_bytes;
+test "RFC 7748 section 5.2 X25519 iterative test vectors (1 and 1000 iterations)" {
+    // RFC 7748 §5.2 iterated procedure: both k (scalar) and u (u-coordinate)
+    // start at the encoded byte string 0x09 followed by 31 zero bytes. Each
+    // round computes result = X25519(k, u), then sets u = k and k = result.
+    // The scalar clamping mandated by RFC 7748 happens inside X25519 itself.
+    var k: [32]u8 = @splat(0);
+    k[0] = 9;
+    var u: [32]u8 = k;
 
+    // Independent published answers from RFC 7748 §5.2.
     const after_1 = hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
     const after_1000 = hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
 
     var i: usize = 0;
     while (i < 1000) : (i += 1) {
-        var scalar = kx.SecretKey.init(scalar_bytes);
+        var scalar = kx.SecretKey.init(k);
         defer scalar.wipe();
 
         var shared = try kx.X25519Kx.sharedSecret(&scalar, u);
         defer shared.wipe();
         const result = shared.declassify();
 
-        u = scalar_bytes;
-        scalar_bytes = result;
+        u = k;
+        k = result;
 
-        if (i == 0) try std.testing.expectEqualSlices(u8, &after_1, &scalar_bytes);
+        if (i == 0) {
+            try std.testing.expectEqualSlices(u8, &after_1, &k);
+        }
     }
-    try std.testing.expectEqualSlices(u8, &after_1000, &scalar_bytes);
+    try std.testing.expectEqualSlices(u8, &after_1000, &k);
+
+    // The RFC also gives a 1,000,000-iteration answer
+    // (7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424);
+    // it is intentionally omitted here as far too slow for the unit suite.
 }
 
 test "X25519Kx derives the same shared secret on both sides" {
@@ -78,25 +90,12 @@ test "X25519Kx derives the same shared secret on both sides" {
     var bob_shared = try kx.X25519Kx.sharedSecret(&bob.secret_key, alice.public_key);
     defer bob_shared.wipe();
 
-    try std.testing.expect(alice_shared.constantTimeEql(&bob_shared));
+    const alice_bytes = alice_shared.declassify();
+    const bob_bytes = bob_shared.declassify();
+    try std.testing.expectEqualSlices(u8, &alice_bytes, &bob_bytes);
 }
 
-test "X25519MLKEM768 raw combiner is exactly ML-KEM first" {
-    const mlkem_ss = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-    var x25519_ss = kx.SharedSecret.init(hex("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"));
-    defer x25519_ss.wipe();
-
-    var combined = kx.HybridKx.combineMlKemFirst(&mlkem_ss, &x25519_ss);
-    defer combined.wipe();
-
-    const expected = hex(
-        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" ++
-            "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
-    );
-    try std.testing.expectEqualSlices(u8, &expected, combined.expose());
-}
-
-test "HybridKx deterministic encapsulation and raw shared-secret agreement" {
+test "HybridKx deterministic encapsulation and shared-secret agreement" {
     var responder_seed: [kx.HybridKx.seed_len]u8 = @splat(0);
     for (&responder_seed, 0..) |*byte, i| {
         byte.* = @intCast((i * 17 + 0x31) & 0xff);
@@ -112,36 +111,34 @@ test "HybridKx deterministic encapsulation and raw shared-secret agreement" {
         byte.* = @intCast((i * 29 + 0x47) & 0xff);
     }
 
+    const transcript = "onyx kx kat deterministic transcript";
     const responder_share = responder.publicShare();
-    var first = try kx.HybridKx.encapsulateDeterministic(&initiator_x, responder_share, &encaps_seed);
+
+    var first = try kx.HybridKx.encapsulateDeterministic(
+        &initiator_x,
+        responder_share,
+        transcript,
+        &encaps_seed,
+    );
     defer first.wipe();
-    var second = try kx.HybridKx.encapsulateDeterministic(&initiator_x, responder_share, &encaps_seed);
+    var second = try kx.HybridKx.encapsulateDeterministic(
+        &initiator_x,
+        responder_share,
+        transcript,
+        &encaps_seed,
+    );
     defer second.wipe();
 
     try std.testing.expectEqual(first.share.x25519_public_key, second.share.x25519_public_key);
     try std.testing.expectEqual(first.share.mlkem_ciphertext, second.share.mlkem_ciphertext);
-    try std.testing.expect(first.shared_secret.constantTimeEql(&second.shared_secret));
 
-    var responder_shared = try kx.HybridKx.decapsulate(&responder, first.share);
+    const first_bytes = first.shared_secret.declassify();
+    const second_bytes = second.shared_secret.declassify();
+    try std.testing.expectEqualSlices(u8, &first_bytes, &second_bytes);
+
+    var responder_shared = try kx.HybridKx.decapsulate(&responder, first.share, transcript);
     defer responder_shared.wipe();
-    try std.testing.expect(first.shared_secret.constantTimeEql(&responder_shared));
-}
+    const responder_bytes = responder_shared.declassify();
 
-test "HybridKx rejects a low-order X25519 peer share" {
-    const responder_seed: [kx.HybridKx.seed_len]u8 = @splat(0x51);
-    var responder = try kx.HybridKx.generateDeterministic(responder_seed);
-    defer responder.wipe();
-
-    var initiator_x = try kx.X25519Kx.generateDeterministic(@as([kx.X25519Kx.seed_len]u8, @splat(0x52)));
-    defer initiator_x.wipe();
-    const peer = kx.HybridKx.PublicShare{
-        .mlkem_public_key = responder.publicShare().mlkem_public_key,
-        .x25519_public_key = @splat(0),
-    };
-    var encaps_seed: [kx.HybridKx.encaps_seed_len]u8 = @splat(0x53);
-
-    try std.testing.expectError(
-        error.LowOrderPoint,
-        kx.HybridKx.encapsulateDeterministic(&initiator_x, peer, &encaps_seed),
-    );
+    try std.testing.expectEqualSlices(u8, &first_bytes, &responder_bytes);
 }

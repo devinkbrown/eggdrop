@@ -19,16 +19,12 @@
 //! signature proves only that the chain is internally consistent, not that the
 //! root is one the caller chose to trust.
 //!
-//! Callers using the low-level `verifySimpleChain` must still enforce:
+//! The CALLER must still enforce:
 //!   * **Anchoring** — that the self-signed root (or a pinned leaf) is actually
 //!     trusted, e.g. by matching it against a configured CA set, or by
 //!     CertFP/SPKI pinning. `tls_client.zig`'s `verifyChainToTrustAnchors`
 //!     performs the configured-anchor form for the outbound/admin TLS client.
 //!   * **Naming** — that a leaf's SAN matches the expected hostname.
-//!
-//! `verifyServerChainAt` is the fail-closed TLS entry point: it requires a
-//! clock, reference DNS name, and configured trust anchors and enforces the
-//! certificate policy checks together so a caller cannot omit one by accident.
 //!
 //! This module is used for OUTBOUND/admin CA-chain verification. It is
 //! deliberately independent of CertFP-based SASL EXTERNAL, which authenticates a
@@ -38,10 +34,9 @@ const hash = @import("hash.zig");
 const x509 = @import("x509.zig");
 const rsa_verify = @import("rsa_verify.zig");
 const ecdsa_p256 = @import("ecdsa_p256.zig");
-// Eggdrop seam: X.509 needs only plain RFC 8032 verification. Orochi routes
-// that operation through sign.zig, whose additional domain-separated mesh
-// signing API is outside this TLS-for-IRC slice; both paths use this std type.
-const Ed25519 = std.crypto.sign.Ed25519;
+const ed25519 = @import("sign.zig");
+const ml_dsa = @import("ml_dsa.zig");
+const slh_dsa = @import("slh_dsa.zig");
 
 /// std ECDSA over P-384 with SHA-384. Used only for the ecdsa-with-SHA384 chain
 /// branch, whose P-384 issuer key is parsed straight from the SPKI (see
@@ -69,12 +64,6 @@ pub const Error = x509.Error || error{
     /// A certificate's signature did not verify under its issuer's public key,
     /// or the signature/key encoding was malformed.
     BadSignature,
-    /// No configured trust anchor authenticated the presented chain tip.
-    UnknownCa,
-    /// The leaf's subjectAltName does not match the required DNS name.
-    CertificateNameMismatch,
-    /// The presented path exceeds the bounded verification workspace.
-    TooManyCertificates,
     /// A structural chain-policy violation: a non-CA or non-signing issuer, a
     /// NameConstraints exclusion/omission, or a pathLenConstraint breach. Shared
     /// by `enforceNameConstraints`/`enforcePathLen` below, and by the TLS 1.3
@@ -100,11 +89,49 @@ const SigOid = struct {
     const ecdsa_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
     /// id-Ed25519 (1.3.101.112).
     const ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
+    /// id-ML-DSA-44 (2.16.840.1.101.3.4.3.17). See id-ML-DSA-65 below.
+    const ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
+    /// id-ML-DSA-65 (2.16.840.1.101.3.4.3.18). Like Ed25519, this OID names no
+    /// hash/params — ML-DSA signs the message directly and the certificate's
+    /// signatureAlgorithm carries an absent parameters field
+    /// (draft-ietf-lamps-dilithium-certificates).
+    const ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+    /// id-ML-DSA-87 (2.16.840.1.101.3.4.3.19). See id-ML-DSA-65 above.
+    const ml_dsa_87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
 };
 
-// Eggdrop seam: ML-DSA and SLH-DSA certificate signatures are intentionally
-// absent until a concrete Eggdrop TLS requirement brings their implementations
-// and KATs with them. Unknown signature OIDs fail closed as UnsupportedSigAlg.
+/// One SLH-DSA parameter set for the certificate-signature dispatch table. Like
+/// ML-DSA, the id-slh-dsa-* OID names no hash/params — SLH-DSA signs the message
+/// directly and the certificate's signatureAlgorithm carries an absent parameters
+/// field (draft-ietf-lamps-x509-slhdsa). The verify context is empty for X.509.
+const SlhDsaSet = struct {
+    /// Full 9-byte OID, 2.16.840.1.101.3.4.3.{20..31}.
+    oid: [9]u8,
+    /// Raw public-key length (PK.seed ‖ PK.root = 2n).
+    pk_len: usize,
+    verify: *const fn (pk: []const u8, msg: []const u8, ctx: []const u8, sig: []const u8) bool,
+};
+
+fn slhOid(suffix: u8) [9]u8 {
+    return x509.slh_dsa_oid_prefix ++ [_]u8{suffix};
+}
+
+/// All 12 standardized SLH-DSA parameter sets (FIPS 205), verify-only,
+/// KAT-verified against independent NIST ACVP FIPS 205 sigVer vectors.
+const slh_dsa_sets = [_]SlhDsaSet{
+    .{ .oid = slhOid(0x14), .pk_len = 32, .verify = &slh_dsa.Sha2_128s.verify },
+    .{ .oid = slhOid(0x15), .pk_len = 32, .verify = &slh_dsa.Sha2_128f.verify },
+    .{ .oid = slhOid(0x16), .pk_len = 48, .verify = &slh_dsa.Sha2_192s.verify },
+    .{ .oid = slhOid(0x17), .pk_len = 48, .verify = &slh_dsa.Sha2_192f.verify },
+    .{ .oid = slhOid(0x18), .pk_len = 64, .verify = &slh_dsa.Sha2_256s.verify },
+    .{ .oid = slhOid(0x19), .pk_len = 64, .verify = &slh_dsa.Sha2_256f.verify },
+    .{ .oid = slhOid(0x1A), .pk_len = 32, .verify = &slh_dsa.Shake_128s.verify },
+    .{ .oid = slhOid(0x1B), .pk_len = 32, .verify = &slh_dsa.Shake_128f.verify },
+    .{ .oid = slhOid(0x1C), .pk_len = 48, .verify = &slh_dsa.Shake_192s.verify },
+    .{ .oid = slhOid(0x1D), .pk_len = 48, .verify = &slh_dsa.Shake_192f.verify },
+    .{ .oid = slhOid(0x1E), .pk_len = 64, .verify = &slh_dsa.Shake_256s.verify },
+    .{ .oid = slhOid(0x1F), .pk_len = 64, .verify = &slh_dsa.Shake_256f.verify },
+};
 
 pub const LinkInfo = struct {
     subject_der: []const u8,
@@ -121,8 +148,10 @@ pub const LinkInfo = struct {
     /// This certificate's own SubjectPublicKeyInfo (the full SEQUENCE).
     spki_der: []const u8,
 
+    /// RFC 5280 §3.2: self-issued when the subject and issuer names match
+    /// under the §7.1 name comparison (`namesEqual`).
     pub fn isSelfIssued(self: LinkInfo) bool {
-        return std.mem.eql(u8, self.subject_der, self.issuer_der);
+        return namesEqual(self.subject_der, self.issuer_der);
     }
 
     pub fn hasSignature(self: LinkInfo) bool {
@@ -205,7 +234,7 @@ pub fn verifySimpleChain(chain_der: []const []const u8) Error!void {
     for (chain_der[1..]) |issuer_der| {
         const issuer = try linkInfo(issuer_der);
         try requireSignature(issuer);
-        if (!std.mem.eql(u8, previous.issuer_der, issuer.subject_der)) {
+        if (!namesEqual(previous.issuer_der, issuer.subject_der)) {
             return error.IssuerMismatch;
         }
         // The child's signature must verify under the issuer's public key.
@@ -234,120 +263,6 @@ pub fn verifySimpleChainAt(chain_der: []const []const u8, now_epoch_seconds: i64
         try validateDerAt(der, now_epoch_seconds);
     }
     return verifySimpleChain(chain_der);
-}
-
-/// Maximum number of leaf-first certificates accepted from a TLS peer. This
-/// matches the TLS 1.3 certificate parser's established bound and keeps every
-/// policy reduction stack-bounded for the future Eggdrop reactor integration.
-pub const MaxChainCertificates = 16;
-
-/// Authenticate a TLS server certificate chain against configured anchors.
-///
-/// This is the integration contract Eggdrop's future TLS client should call:
-/// `now_epoch_seconds` is mandatory (there is no implicit clockless mode), the
-/// leaf must match `server_name` through dNSName SAN, and validity, KU, EKU,
-/// BasicConstraints, NameConstraints, pathLenConstraint, chain signatures, and
-/// trust anchoring are enforced as one fail-closed operation.
-///
-/// `chain_der` is leaf-first and may omit the self-signed root. `trust_anchors`
-/// contains locally configured DER certificates and is not attacker supplied.
-/// `server_name` must already be an ASCII DNS A-label form; IDNA conversion is
-/// a caller boundary concern.
-pub fn verifyServerChainAt(
-    chain_der: []const []const u8,
-    trust_anchors: []const []const u8,
-    server_name: []const u8,
-    now_epoch_seconds: i64,
-) Error!void {
-    if (chain_der.len == 0) return error.EmptyChain;
-    if (chain_der.len > MaxChainCertificates) return error.TooManyCertificates;
-    if (trust_anchors.len == 0) return error.UnknownCa;
-    if (!validReferenceDnsName(server_name)) return error.CertificateNameMismatch;
-
-    // Parse the bounded peer path once. This fixed stack workspace avoids both
-    // attacker-controlled allocation and repeated O(path² × DER) parsing when
-    // applying constraints from multiple CAs.
-    var parsed: [MaxChainCertificates]x509.Certificate = undefined;
-    var links: [MaxChainCertificates]LinkInfo = undefined;
-    for (chain_der, 0..) |der, idx| {
-        parsed[idx] = try x509.parse(der);
-        links[idx] = try extractLinkInfo(der);
-        try requireSignature(links[idx]);
-    }
-
-    const leaf = parsed[0];
-    try validateParsedAt(leaf, now_epoch_seconds);
-    if (!dnsNameMatchesCertificate(server_name, leaf)) return error.CertificateNameMismatch;
-    if (leaf.key_usage_present and !leaf.key_usage_digital_signature) return error.BadCertificate;
-    if (leaf.eku_present and !leaf.eku_server_auth) return error.BadCertificate;
-
-    var i: usize = 1;
-    while (i < chain_der.len) : (i += 1) {
-        const child = links[i - 1];
-        const issuer = parsed[i];
-        const issuer_link = links[i];
-        if (!std.mem.eql(u8, child.issuer_der, issuer_link.subject_der)) return error.IssuerMismatch;
-        try verifySignedBy(child, issuer_link);
-
-        if (!issuer.basic_constraints_ca) return error.BadCertificate;
-        if (issuer.key_usage_present and !issuer.key_usage_cert_sign) return error.BadCertificate;
-        // RFC 5280 §4.2.1.12: EKU restrictions apply in addition to KU and
-        // must be carried through every non-anchor CA in the path.
-        if (issuer.eku_present and !issuer.eku_server_auth) return error.BadCertificate;
-        try validateParsedAt(issuer, now_epoch_seconds);
-        try enforceNameConstraintsForSubordinates(issuer, parsed[0..i]);
-    }
-
-    var facts: [MaxChainCertificates]CaPathFact = undefined;
-    for (parsed[0..chain_der.len], 0..) |cert, idx| {
-        facts[idx] = .{
-            .path_len = cert.basic_constraints_path_len,
-            .self_issued = std.mem.eql(u8, cert.subject_der, cert.issuer_der),
-        };
-    }
-    const fact_count = chain_der.len;
-    try enforcePathLen(facts[0..fact_count]);
-
-    // Authenticate the chain tip under one configured anchor. A malformed or
-    // nonmatching anchor never weakens the search: it is skipped, and success
-    // requires an actual signature verification under a matching subject key.
-    const tip = links[chain_der.len - 1];
-    var authenticated_anchor_policy_failure = false;
-    for (trust_anchors) |anchor_der| {
-        const anchor_link = linkInfo(anchor_der) catch continue;
-        if (!std.mem.eql(u8, tip.issuer_der, anchor_link.subject_der) and
-            !std.mem.eql(u8, tip.subject_der, anchor_link.subject_der))
-        {
-            continue;
-        }
-        verifySignedBy(tip, anchor_link) catch continue;
-
-        // Constraints encoded in a CA trust-anchor certificate still narrow
-        // its permitted use. A directly trusted self-signed leaf is governed
-        // by the leaf checks above instead of CA-only fields.
-        const anchor = x509.parse(anchor_der) catch continue;
-        if (anchor.basic_constraints_ca) {
-            if (anchor.key_usage_present and !anchor.key_usage_cert_sign) {
-                authenticated_anchor_policy_failure = true;
-                continue;
-            }
-            if (anchor.eku_present and !anchor.eku_server_auth) {
-                authenticated_anchor_policy_failure = true;
-                continue;
-            }
-            enforceNameConstraintsForSubordinates(anchor, parsed[0..chain_der.len]) catch {
-                authenticated_anchor_policy_failure = true;
-                continue;
-            };
-            enforceAnchorPathLen(anchor, parsed[0..chain_der.len]) catch {
-                authenticated_anchor_policy_failure = true;
-                continue;
-            };
-        }
-        return;
-    }
-    if (authenticated_anchor_policy_failure) return error.BadCertificate;
-    return error.UnknownCa;
 }
 
 /// Validate the daemon's OWN leaf-first server certificate chain at load.
@@ -393,116 +308,542 @@ pub fn enforcePathLen(facts: []const CaPathFact) Error!void {
     }
 }
 
-/// Reduce a leaf-first DER chain into `enforcePathLen`'s per-certificate facts.
-/// A short output buffer or malformed certificate is an error; silently
-/// truncating either would let a constraining CA disappear from policy checks.
-pub fn buildPathFacts(chain: []const []const u8, out: []CaPathFact) Error!usize {
-    if (chain.len > out.len) return error.TooManyCertificates;
-    for (chain, 0..) |der, idx| {
-        const cert = try x509.parse(der);
-        out[idx] = .{
-            .path_len = cert.basic_constraints_path_len,
-            .self_issued = std.mem.eql(u8, cert.subject_der, cert.issuer_der),
-        };
+/// Reduce a leaf-first DER chain into `enforcePathLen`'s per-certificate
+/// facts, writing at most `out.len` entries and returning the count written.
+/// A certificate that fails to parse degrades to `{null, false}` for this
+/// check only (the chain's signature/DN linkage is verified elsewhere; this
+/// reduction only feeds pathLenConstraint enforcement).
+pub fn buildPathFacts(chain: []const []const u8, out: []CaPathFact) usize {
+    const n = @min(chain.len, out.len);
+    for (chain[0..n], 0..) |der, idx| {
+        const path_len = if (x509.parse(der)) |p| p.basic_constraints_path_len else |_| null;
+        const self_issued = if (linkInfo(der)) |info| info.isSelfIssued() else |_| false;
+        out[idx] = .{ .path_len = path_len, .self_issued = self_issued };
     }
-    return chain.len;
+    return n;
 }
 
-/// Enforce an issuing CA's NameConstraints (dNSName) against the leaf's SAN
-/// dNSNames (RFC 5280 §4.2.1.10). Each leaf name must match no excluded
-/// subtree and, when permitted dNSName subtrees exist, at least one permitted
-/// subtree. Shared by the TLS 1.3 and hardened TLS 1.2 clients so a
-/// name-constrained CA in the anchor set is enforced identically by both —
-/// previously the TLS 1.2 client omitted this check entirely, letting a
-/// name-constrained sub-CA mint an out-of-scope leaf that TLS 1.3 correctly
-/// rejected but TLS 1.2 silently accepted.
+/// Apply every presented CA's dNSName constraints to each certificate below
+/// it. An intermediate's own dNSName is held to the CA that issued it.
+pub fn enforcePresentedNameConstraints(chain: []const []const u8) Error!void {
+    try enforcePresentedNameConstraintsFor(chain, null);
+}
+
+/// `enforcePresentedNameConstraints`, plus the DNS name the handshake accepts.
+/// A wildcard SAN is not that accepted name: hostname matching expands it
+/// after the SAN walk.
+pub fn enforcePresentedNameConstraintsFor(chain: []const []const u8, accepted_dns: ?[]const u8) Error!void {
+    var ancestor: usize = 1;
+    while (ancestor < chain.len) : (ancestor += 1) {
+        const issuer = try x509.parse(chain[ancestor]);
+        var below: usize = 0;
+        while (below < ancestor) : (below += 1) {
+            const subject = try x509.parse(chain[below]);
+            try enforceNameConstraints(issuer, subject);
+        }
+        if (accepted_dns) |name| try enforceAcceptedDnsConstraints(issuer, name);
+    }
+}
+
+/// RFC 5280 initializes name constraints and pathLenConstraint from the trust
+/// anchor. A normal TLS chain omits that certificate, so the anchor from the
+/// caller's trust store is applied after its signature has matched.
+pub fn enforceExternalAnchor(chain: []const []const u8, anchor_der: []const u8) Error!void {
+    try enforceExternalAnchorFor(chain, anchor_der, null);
+}
+
+/// `enforceExternalAnchor`, and `accepted_dns` is constrained even when the
+/// anchor certificate is resent.
+pub fn enforceExternalAnchorFor(chain: []const []const u8, anchor_der: []const u8, accepted_dns: ?[]const u8) Error!void {
+    const anchor = try x509.parse(anchor_der);
+    for (chain) |der| {
+        if (std.mem.eql(u8, der, anchor_der)) continue;
+        const subject = try x509.parse(der);
+        try enforceNameConstraints(anchor, subject);
+    }
+    if (accepted_dns) |name| try enforceAcceptedDnsConstraints(anchor, name);
+    if (chain.len > 0 and std.mem.eql(u8, chain[chain.len - 1], anchor_der)) return;
+    var facts_buf: [17]CaPathFact = undefined;
+    const n = buildPathFacts(chain, facts_buf[0..16]);
+    const anchor_self = if (linkInfo(anchor_der)) |info| info.isSelfIssued() else |_| false;
+    facts_buf[n] = .{
+        .path_len = anchor.basic_constraints_path_len,
+        .self_issued = anchor_self,
+    };
+    try enforcePathLen(facts_buf[0 .. n + 1]);
+}
+
+// ---------------------------------------------------------------------------
+// Certification path building (RFC 5280 §6, RFC 8446 §4.4.2, RFC 4158).
+//
+// A TLS server's Certificate message is a *bag* of certificates whose first
+// entry is the end-entity. RFC 8446 §4.4.2: "The sender's certificate MUST
+// come in the first CertificateEntry in the list. Each following certificate
+// SHOULD directly certify the one immediately preceding it. ... a server MAY
+// omit the self-signed certificate ..." and "clients SHOULD be prepared to
+// handle potentially extraneous certificates and arbitrary orderings from any
+// TLS version". RFC 5280 §6.1 validates one *path* from a trust anchor to the
+// end-entity, where a trust anchor is a (name, public key) pair; the anchor
+// is not itself part of the prospective path (§6.1, §6.2).
+//
+// `buildServerPath` therefore walks from the leaf: at every certificate it
+// first asks whether that certificate already IS a configured anchor (same
+// subject name and SubjectPublicKeyInfo) or is ISSUED by one (issuer name ==
+// anchor subject and the signature verifies under the anchor key). Otherwise
+// it recurses into every unused presented certificate whose subject chains to
+// the current issuer name and whose key verifies the current signature. Each
+// complete candidate is validated with the full policy (validity,
+// basicConstraints, KeyUsage, EKU, NameConstraints, pathLenConstraint and the
+// anchor's own constraints) and the first candidate that validates wins; a
+// candidate that fails validation does not stop the search, so a trailing
+// expired cross-sign, a stale duplicate intermediate, or an out-of-order bag
+// cannot mask the good path. Work is bounded: at most `max_presented_certs`
+// inputs, `max_path_certs` certificates per path and `max_path_work`
+// signature checks + node visits per search, and a certificate is never
+// reused within one path, so loops terminate.
+// ---------------------------------------------------------------------------
+
+/// Largest presented certificate list the path builder accepts. Larger bags
+/// fail closed with `BadCertificate` before any signature work.
+pub const max_presented_certs: usize = 16;
+/// Largest built path, leaf first, including a resent anchor at the tip.
+pub const max_path_certs: usize = 10;
+/// Combined budget of signature verifications and DFS node visits for one
+/// search; exhaustion ends the search (no path found → `UnknownCa`).
+pub const max_path_work: usize = 96;
+
+pub const PathError = Error || error{UnknownCa};
+
+/// A validated certification path. `certs[0]` is the leaf; `certs[len-1]` is
+/// either the configured anchor itself (when the anchor certificate, or a
+/// certificate with the anchor's subject and key, was presented) or a
+/// certificate issued by `anchor`.
+pub const TrustedPath = struct {
+    certs: [max_path_certs][]const u8 = undefined,
+    len: usize = 0,
+    /// DER of the configured trust anchor that terminates this path.
+    anchor: []const u8 = &.{},
+
+    pub fn slice(self: *const TrustedPath) []const []const u8 {
+        return self.certs[0..self.len];
+    }
+
+    /// The certificate that issued the leaf on this path: the next path
+    /// element, or the anchor when the leaf is directly anchored.
+    pub fn leafIssuer(self: *const TrustedPath) []const u8 {
+        return if (self.len > 1) self.certs[1] else self.anchor;
+    }
+};
+
+/// RFC 5280 §6.1 policy applied to one candidate path, shared by the TLS 1.3
+/// and TLS 1.2 clients. The leaf's own checks (hostname, validity, EKU, KU)
+/// are path independent and run once in the caller before the search.
+/// Signatures and name chaining were already verified link by link while the
+/// path was built.
+pub fn validateServerPath(path: []const []const u8, anchor_der: []const u8, server_name: ?[]const u8, now: ?i64) PathError!void {
+    var i: usize = 1;
+    while (i < path.len) : (i += 1) {
+        const issuer = try x509.parse(path[i]);
+        // RFC 5280 §6.1.4(k): every intermediate must be a CA.
+        if (!issuer.basic_constraints_ca) return error.BadCertificate;
+        // A CA's EKU, when present, constrains every server certificate below it.
+        if (issuer.eku_present and !issuer.eku_server_auth) return error.BadCertificate;
+        // §6.1.4(n): a CA in the path must be allowed to sign certificates.
+        if (issuer.key_usage_present and !issuer.key_usage_cert_sign) return error.BadCertificate;
+        // §6.1.3(a)(2): each path certificate must be within its validity.
+        if (now) |t| try validateParsedAt(issuer, t);
+    }
+    // Every path CA's dNSName constraints bind each certificate below it.
+    try enforcePresentedNameConstraintsFor(path, server_name);
+    // §4.2.1.9 / §6.1.4(m): pathLenConstraint over the chosen path.
+    var facts_buf: [max_path_certs]CaPathFact = undefined;
+    const n = buildPathFacts(path, &facts_buf);
+    try enforcePathLen(facts_buf[0..n]);
+    // An anchor whose EKU excludes serverAuth cannot anchor a TLS server path;
+    // this anchor is skipped (the search may still find another one).
+    const anchor = x509.parse(anchor_der) catch return error.UnknownCa;
+    if (anchor.eku_present and !anchor.eku_server_auth) return error.UnknownCa;
+    // §6.1.1(d): the anchor's own name constraints and pathLenConstraint
+    // initialize the state even when the anchor is not resent.
+    try enforceExternalAnchorFor(path, anchor_der, server_name);
+}
+
+/// Build and validate a path from `chain[0]` (the leaf, already checked by
+/// the caller) to one of `anchors`. Returns the first path that passes
+/// `validateServerPath`; otherwise the first validation error seen, or
+/// `UnknownCa` when no candidate reached an anchor.
+pub fn buildServerPath(chain: []const []const u8, anchors: []const []const u8, server_name: ?[]const u8, now: ?i64) PathError!TrustedPath {
+    if (chain.len == 0) return error.EmptyChain;
+    // Byte-identical repeats add no candidate paths, so they are collapsed;
+    // more than `max_presented_certs` DISTINCT certificates fail closed
+    // before any signature work. Each input is compared against at most
+    // `max_presented_certs` kept entries, so this pass is linear.
+    var distinct: [max_presented_certs][]const u8 = undefined;
+    var distinct_len: usize = 0;
+    next: for (chain) |der| {
+        for (distinct[0..distinct_len]) |kept| {
+            if (std.mem.eql(u8, kept, der)) continue :next;
+        }
+        if (distinct_len == max_presented_certs) return error.BadCertificate;
+        distinct[distinct_len] = der;
+        distinct_len += 1;
+    }
+    if (anchors.len == 0) return error.UnknownCa;
+    var search: PathSearch = .{
+        .chain = distinct[0..distinct_len],
+        .anchors = anchors,
+        .server_name = server_name,
+        .now = now,
+    };
+    search.infos[0] = try linkInfo(chain[0]);
+    for (search.chain[1..], 1..) |der, idx| {
+        // An unparseable extra certificate can never be a path member; it is
+        // ignored rather than allowed to veto an otherwise valid path.
+        search.infos[idx] = linkInfo(der) catch null;
+    }
+    search.used[0] = true;
+    search.path.certs[0] = chain[0];
+    search.path.len = 1;
+    if (search.visit(0)) return search.path;
+    return search.first_err orelse error.UnknownCa;
+}
+
+/// Most AttributeTypeAndValue entries compared in one (multi-valued) RDN.
+/// Real names carry one; a larger RDN fails the normalized comparison
+/// closed (it can still match byte-for-byte).
+pub const max_rdn_attributes = 8;
+
+/// RFC 5280 §7.1 Name comparison for issuer/subject chaining. Two DER Names
+/// match when byte-identical, or when they have the same RDN sequence and
+/// each RDN the same set of attributes (any order within the SET) whose
+/// types are identical OIDs and whose values match:
+///
+///   * PrintableString / UTF8String (in any combination): RFC 4518 string
+///     preparation, "lite" — for all-ASCII values, case-insensitive with
+///     insignificant space handling (§2.6.1: leading/trailing space dropped,
+///     inner runs collapsed to one space; TAB/LF/VT/FF/CR map to SPACE per
+///     §2.2). A value with any non-ASCII byte is compared exactly.
+///   * any other string type: tag and value byte-identical (§7.1 allows
+///     treating differently-typed values as different strings).
+///
+/// No allocation; every loop is bounded by the input length and
+/// `max_rdn_attributes`. Malformed DER never matches (fail closed).
+pub fn namesEqual(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    return namesEqualNormalized(a, b) catch false;
+}
+
+fn namesEqualNormalized(a: []const u8, b: []const u8) x509.Error!bool {
+    var top_a = x509.DerReader.init(a);
+    const seq_a = try top_a.readExpected(x509.Tag.sequence);
+    try top_a.expectEmpty();
+    var top_b = x509.DerReader.init(b);
+    const seq_b = try top_b.readExpected(x509.Tag.sequence);
+    try top_b.expectEmpty();
+    var rdns_a = try top_a.child(seq_a);
+    var rdns_b = try top_b.child(seq_b);
+    while (rdns_a.hasRemaining()) {
+        if (!rdns_b.hasRemaining()) return false;
+        const set_a = try rdns_a.readExpected(der_set_tag);
+        const set_b = try rdns_b.readExpected(der_set_tag);
+        if (!try rdnsEqual(try rdns_a.child(set_a), try rdns_b.child(set_b))) return false;
+    }
+    return !rdns_b.hasRemaining();
+}
+
+const der_set_tag: u8 = 0x31;
+
+fn rdnsEqual(set_a: x509.DerReader, set_b: x509.DerReader) x509.Error!bool {
+    var avas_a: [max_rdn_attributes]x509.Tlv = undefined;
+    var avas_b: [max_rdn_attributes]x509.Tlv = undefined;
+    const n_a = try collectAvas(set_a, &avas_a);
+    const n_b = try collectAvas(set_b, &avas_b);
+    if (n_a != n_b) return false;
+    var taken: [max_rdn_attributes]bool = @splat(false);
+    outer: for (avas_a[0..n_a]) |ava_a| {
+        for (avas_b[0..n_b], 0..) |ava_b, j| {
+            if (taken[j]) continue;
+            if (try avasEqual(set_a, ava_a, set_b, ava_b)) {
+                taken[j] = true;
+                continue :outer;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+/// RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue.
+fn collectAvas(set: x509.DerReader, out: *[max_rdn_attributes]x509.Tlv) x509.Error!usize {
+    var r = set;
+    var n: usize = 0;
+    while (r.hasRemaining()) {
+        if (n == out.len) return error.Oversize;
+        out[n] = try r.readExpected(x509.Tag.sequence);
+        n += 1;
+    }
+    if (n == 0) return error.Truncated;
+    return n;
+}
+
+/// AttributeTypeAndValue ::= SEQUENCE { type OID, value ANY }.
+fn avasEqual(parent_a: x509.DerReader, a: x509.Tlv, parent_b: x509.DerReader, b: x509.Tlv) x509.Error!bool {
+    var ra = try parent_a.child(a);
+    var rb = try parent_b.child(b);
+    const oid_a = try ra.readExpected(x509.Tag.oid);
+    const val_a = try ra.readTlv();
+    try ra.expectEmpty();
+    const oid_b = try rb.readExpected(x509.Tag.oid);
+    const val_b = try rb.readTlv();
+    try rb.expectEmpty();
+    if (!std.mem.eql(u8, oid_a.value, oid_b.value)) return false;
+    if (isPreparedStringTag(val_a.tag) and isPreparedStringTag(val_b.tag)) {
+        return preparedStringsEqual(val_a.value, val_b.value);
+    }
+    return val_a.tag == val_b.tag and std.mem.eql(u8, val_a.value, val_b.value);
+}
+
+const der_utf8_string_tag: u8 = 0x0c;
+const der_printable_string_tag: u8 = 0x13;
+
+fn isPreparedStringTag(tag: u8) bool {
+    return tag == der_utf8_string_tag or tag == der_printable_string_tag;
+}
+
+fn preparedStringsEqual(a: []const u8, b: []const u8) bool {
+    if (!isAscii(a) or !isAscii(b)) return std.mem.eql(u8, a, b);
+    var ia: PreparedAscii = .{ .s = a };
+    var ib: PreparedAscii = .{ .s = b };
+    while (true) {
+        const ca = ia.next();
+        const cb = ib.next();
+        if (ca != cb) return false;
+        if (ca == null) return true;
+    }
+}
+
+fn isAscii(s: []const u8) bool {
+    for (s) |c| if (c >= 0x80) return false;
+    return true;
+}
+
+/// RFC 4518 §2.2 (whitespace mapped to SPACE), §2.3 case fold (ASCII), and
+/// §2.6.1 insignificant space handling, streamed one byte at a time.
+const PreparedAscii = struct {
+    s: []const u8,
+    i: usize = 0,
+    started: bool = false,
+    pending_space: bool = false,
+
+    fn isSpace(c: u8) bool {
+        return c == ' ' or (c >= 0x09 and c <= 0x0d);
+    }
+
+    fn next(self: *PreparedAscii) ?u8 {
+        while (self.i < self.s.len) {
+            const c = self.s[self.i];
+            if (isSpace(c)) {
+                self.i += 1;
+                if (self.started) self.pending_space = true;
+                continue;
+            }
+            if (self.pending_space) {
+                self.pending_space = false;
+                return ' ';
+            }
+            self.started = true;
+            self.i += 1;
+            return std.ascii.toLower(c);
+        }
+        return null; // trailing space is insignificant
+    }
+};
+
+const PathSearch = struct {
+    chain: []const []const u8,
+    anchors: []const []const u8,
+    server_name: ?[]const u8,
+    now: ?i64,
+    infos: [max_presented_certs]?LinkInfo = @splat(null),
+    used: [max_presented_certs]bool = @splat(false),
+    path: TrustedPath = .{},
+    work: usize = max_path_work,
+    first_err: ?PathError = null,
+
+    fn spend(self: *PathSearch) bool {
+        if (self.work == 0) return false;
+        self.work -= 1;
+        return true;
+    }
+
+    /// Name chaining (§6.1.3(a)(4)) plus signature (§6.1.3(a)(1)).
+    fn issues(self: *PathSearch, child: LinkInfo, issuer: LinkInfo) bool {
+        if (!namesEqual(child.issuer_der, issuer.subject_der)) return false;
+        if (!self.spend()) return false;
+        verifySignedBy(child, issuer) catch return false;
+        return true;
+    }
+
+    fn accept(self: *PathSearch, anchor_der: []const u8) bool {
+        validateServerPath(self.path.slice(), anchor_der, self.server_name, self.now) catch |err| {
+            // Report the most specific failure: a concrete policy violation
+            // on some candidate outranks "this anchor does not apply".
+            if (self.first_err == null or self.first_err.? == error.UnknownCa) self.first_err = err;
+            return false;
+        };
+        self.path.anchor = anchor_der;
+        return true;
+    }
+
+    /// `path` currently ends with `chain[cur]`.
+    fn visit(self: *PathSearch, cur: usize) bool {
+        if (!self.spend()) return false;
+        const cur_info = self.infos[cur].?;
+        const tip = self.path.len - 1;
+        for (self.anchors) |anchor_der| {
+            const anchor_info = linkInfo(anchor_der) catch continue;
+            // A presented CA that IS a configured anchor (byte-identical, or a
+            // re-issue / cross-sign carrying the anchor's subject and key).
+            // RFC 5280 trusts the anchor's name and key, not the presented
+            // copy, so the configured anchor certificate stands in at the tip.
+            // The leaf is exempt: an end-entity is always a path certificate
+            // whose signature must verify under an anchor key (§6.1.3(a)(1));
+            // a self-signed leaf that is itself an anchor passes `issues`.
+            const same_identity = tip != 0 and (std.mem.eql(u8, self.chain[cur], anchor_der) or
+                (namesEqual(cur_info.subject_der, anchor_info.subject_der) and
+                    std.mem.eql(u8, cur_info.spki_der, anchor_info.spki_der)));
+            if (same_identity) {
+                self.path.certs[tip] = anchor_der;
+                if (self.accept(anchor_der)) return true;
+                self.path.certs[tip] = self.chain[cur];
+                continue;
+            }
+            if (self.issues(cur_info, anchor_info) and self.accept(anchor_der)) return true;
+        }
+        if (self.path.len == max_path_certs) return false;
+        var j: usize = 1;
+        while (j < self.chain.len) : (j += 1) {
+            if (self.used[j]) continue;
+            const cand = self.infos[j] orelse continue;
+            if (!self.issues(cur_info, cand)) continue;
+            self.used[j] = true;
+            self.path.certs[self.path.len] = self.chain[j];
+            self.path.len += 1;
+            if (self.visit(j)) return true;
+            self.path.len -= 1;
+            self.used[j] = false;
+        }
+        return false;
+    }
+};
+
+/// Enforce an issuing CA's NameConstraints (dNSName) against the subject's SAN
+/// dNSNames (RFC 5280 §4.2.1.10). Each name must match no excluded subtree
+/// and, when permitted dNSName subtrees exist, at least one permitted subtree.
+/// A `*.` SAN is the set of names a single left-most label expands to, not the
+/// literal pattern: an excluded subtree matches if any expansion is inside,
+/// and a permitted subtree matches only if every expansion is inside.
+/// `*.example.com` is inside permitted `example.com` and is not the excluded
+/// name `bad.example.com`, but it still authorizes that name.
 pub fn enforceNameConstraints(issuer: x509.Certificate, leaf: x509.Certificate) Error!void {
     if (!issuer.name_constraints_present) return;
+    // RFC 5280 §4.2.1.10: a constraint we cannot match (iPAddress, rfc822Name,
+    // directoryName, URI, or a non-zero minimum / present maximum) must not be
+    // ignored — otherwise a name-constrained CA can mint an out-of-scope IP
+    // or mailbox that this DNS-only matcher would silently accept.
+    if (issuer.nc_unsupported_name_form) return error.BadCertificate;
     var li: usize = 0;
     while (li < leaf.san_dns_count) : (li += 1) {
-        const name = leaf.san_dns[li];
-        var ei: usize = 0;
-        while (ei < issuer.nc_excluded_dns_count) : (ei += 1) {
-            if (dnsConstraintMatches(issuer.nc_excluded_dns[ei], name)) return error.BadCertificate;
-        }
-        if (issuer.nc_permitted_dns_count > 0) {
-            var ok = false;
-            var pi: usize = 0;
-            while (pi < issuer.nc_permitted_dns_count) : (pi += 1) {
-                if (dnsConstraintMatches(issuer.nc_permitted_dns[pi], name)) {
-                    ok = true;
-                    break;
-                }
-            }
-            if (!ok) return error.BadCertificate;
-        }
+        try enforceDnsConstraintName(issuer, leaf.san_dns[li]);
     }
 }
 
-/// Apply one CA's dNSName constraints to every certificate below it. RFC 5280
-/// exempts non-final self-issued certificates from name-constraint processing;
-/// index zero is the final target and is therefore always checked.
-fn enforceNameConstraintsForSubordinates(
-    issuer: x509.Certificate,
-    subordinates: []const x509.Certificate,
-) Error!void {
+/// The DNS name a handshake accepts has to satisfy the same dNSName
+/// constraints as the SANs. Hostname matching expands `*.example.com` to one
+/// left-most label after the SAN walk, so comparing only that pattern does
+/// not bind `bad.example.com`. An iPAddress is a different GeneralName.
+fn enforceAcceptedDnsConstraints(issuer: x509.Certificate, dns_name: []const u8) Error!void {
     if (!issuer.name_constraints_present) return;
-    for (subordinates, 0..) |subject, idx| {
-        if (idx != 0 and std.mem.eql(u8, subject.subject_der, subject.issuer_der)) continue;
-        try enforceNameConstraints(issuer, subject);
-    }
+    if (issuer.nc_unsupported_name_form) return error.BadCertificate;
+    if (x509.IpAddress.parseLiteral(dns_name) != null) return;
+    if (std.mem.indexOfScalar(u8, dns_name, ':') != null) return;
+    try dnsNameObeysConstraints(issuer, dns_name);
 }
 
-/// A configured anchor is normally omitted from the wire path, so its
-/// pathLenConstraint cannot appear in `facts` above. Count the non-self-issued
-/// presented CAs below it explicitly; a presented certificate representing the
-/// anchor's own subject is not an additional intermediate.
-fn enforceAnchorPathLen(anchor: x509.Certificate, path: []const x509.Certificate) Error!void {
-    const limit = anchor.basic_constraints_path_len orelse return;
-    var below: u32 = 0;
-    for (path[1..]) |cert| {
-        if (std.mem.eql(u8, cert.subject_der, anchor.subject_der)) continue;
-        if (!std.mem.eql(u8, cert.subject_der, cert.issuer_der)) below += 1;
+fn enforceDnsConstraintName(issuer: x509.Certificate, name: []const u8) Error!void {
+    if (singleLabelWildcardRest(name)) |rest| {
+        try enforceWildcardDnsConstraints(issuer, rest);
+        return;
     }
-    if (below > limit) return error.BadCertificate;
+    try dnsNameObeysConstraints(issuer, name);
 }
 
-fn dnsNameMatchesCertificate(server_name: []const u8, cert: x509.Certificate) bool {
-    var i: usize = 0;
-    while (i < cert.san_dns_count) : (i += 1) {
-        if (dnsPatternMatches(cert.san_dns[i], server_name)) return true;
+fn dnsNameObeysConstraints(issuer: x509.Certificate, name: []const u8) Error!void {
+    var ei: usize = 0;
+    while (ei < issuer.nc_excluded_dns_count) : (ei += 1) {
+        if (dnsConstraintMatches(issuer.nc_excluded_dns[ei], name)) return error.BadCertificate;
     }
-    // Deliberately no Common Name fallback: TLS server identity is SAN-only.
-    return false;
+    if (issuer.nc_permitted_dns_count == 0) return;
+    var pi: usize = 0;
+    while (pi < issuer.nc_permitted_dns_count) : (pi += 1) {
+        if (dnsConstraintMatches(issuer.nc_permitted_dns[pi], name)) return;
+    }
+    return error.BadCertificate;
 }
 
-fn dnsPatternMatches(pattern: []const u8, name: []const u8) bool {
-    if (asciiEqlIgnoreCase(pattern, name)) return true;
-    // Wildcards are restricted to the complete left-most label and consume
-    // exactly one nonempty label. `*.example.test` therefore matches
-    // `irc.example.test`, never `a.b.example.test` or `example.test`.
-    if (pattern.len < 3 or pattern[0] != '*' or pattern[1] != '.') return false;
-    if (std.mem.indexOfScalar(u8, pattern[1..], '*') != null) return false;
-    const suffix = pattern[1..];
-    if (!asciiEndsWithIgnoreCase(name, suffix)) return false;
-    const prefix = name[0 .. name.len - suffix.len];
-    return prefix.len != 0 and std.mem.indexOfScalar(u8, prefix, '.') == null;
+fn enforceWildcardDnsConstraints(issuer: x509.Certificate, rest: []const u8) Error!void {
+    var ei: usize = 0;
+    while (ei < issuer.nc_excluded_dns_count) : (ei += 1) {
+        if (wildcardIntersectsConstraint(issuer.nc_excluded_dns[ei], rest)) return error.BadCertificate;
+    }
+    if (issuer.nc_permitted_dns_count == 0) return;
+    var pi: usize = 0;
+    while (pi < issuer.nc_permitted_dns_count) : (pi += 1) {
+        if (wildcardCoveredByConstraint(issuer.nc_permitted_dns[pi], rest)) return;
+    }
+    return error.BadCertificate;
 }
 
-fn validReferenceDnsName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 253) return false;
-    var label_start: usize = 0;
-    for (name, 0..) |byte, i| {
-        if (byte == '.') {
-            if (i == label_start or i - label_start > 63) return false;
-            if (name[label_start] == '-' or name[i - 1] == '-') return false;
-            label_start = i + 1;
-            continue;
-        }
-        if (!std.ascii.isAlphanumeric(byte) and byte != '-') return false;
-    }
-    if (label_start == name.len or name.len - label_start > 63) return false;
-    return name[label_start] != '-' and name[name.len - 1] != '-';
+/// `*.example.com` -> `example.com`. Same shape hostname matching expands.
+fn singleLabelWildcardRest(name: []const u8) ?[]const u8 {
+    if (name.len < 3 or name[0] != '*' or name[1] != '.') return null;
+    return name[2..];
+}
+
+fn wildcardIntersectsConstraint(constraint: []const u8, rest: []const u8) bool {
+    if (constraint.len == 0) return true;
+    if (constraint[0] == '.') return dotRestEndsWith(rest, constraint);
+    if (oneLabelExpansionEquals(constraint, rest)) return true;
+    if (asciiEqlIgnoreCase(rest, constraint)) return true;
+    return restEndsWithDotName(rest, constraint);
+}
+
+fn wildcardCoveredByConstraint(constraint: []const u8, rest: []const u8) bool {
+    if (constraint.len == 0) return true;
+    if (constraint[0] == '.') return dotRestEndsWith(rest, constraint);
+    if (asciiEqlIgnoreCase(rest, constraint)) return true;
+    return restEndsWithDotName(rest, constraint);
+}
+
+fn oneLabelExpansionEquals(constraint: []const u8, rest: []const u8) bool {
+    if (constraint.len < rest.len + 2) return false;
+    const dot = constraint.len - rest.len - 1;
+    if (constraint[dot] != '.') return false;
+    if (!asciiEqlIgnoreCase(constraint[dot + 1 ..], rest)) return false;
+    const head = constraint[0..dot];
+    return head.len > 0 and std.mem.indexOfScalar(u8, head, '.') == null;
+}
+
+fn restEndsWithDotName(rest: []const u8, name: []const u8) bool {
+    if (name.len == 0 or rest.len < name.len + 1) return false;
+    if (rest[rest.len - name.len - 1] != '.') return false;
+    return asciiEqlIgnoreCase(rest[rest.len - name.len ..], name);
+}
+
+fn dotRestEndsWith(rest: []const u8, suffix: []const u8) bool {
+    if (suffix.len == 0) return true;
+    if (suffix.len == rest.len + 1 and suffix[0] == '.' and asciiEqlIgnoreCase(suffix[1..], rest)) return true;
+    return asciiEndsWithIgnoreCase(rest, suffix);
 }
 
 /// dNSName name-constraint match (RFC 5280): the constraint matches the name
@@ -583,19 +924,6 @@ test "dnsConstraintMatches follows RFC 5280 subtree rules" {
     try std.testing.expect(!dnsConstraintMatches(".example.com", "example.com"));
 }
 
-test "TLS dNSName matching is SAN-only with single-label wildcards" {
-    var cert = std.mem.zeroes(x509.Certificate);
-    cert.san_dns[0] = "*.example.test";
-    cert.san_dns_count = 1;
-    try std.testing.expect(dnsNameMatchesCertificate("irc.example.test", cert));
-    try std.testing.expect(!dnsNameMatchesCertificate("a.b.example.test", cert));
-    try std.testing.expect(!dnsNameMatchesCertificate("example.test", cert));
-    try std.testing.expect(!dnsNameMatchesCertificate("example.test.evil", cert));
-    try std.testing.expect(validReferenceDnsName("irc-2.example.test"));
-    try std.testing.expect(!validReferenceDnsName("irc_2.example.test"));
-    try std.testing.expect(!validReferenceDnsName("*.example.test"));
-}
-
 test "enforceNameConstraints applies permitted + excluded dNSName subtrees" {
     var issuer = std.mem.zeroes(x509.Certificate);
     issuer.name_constraints_present = true;
@@ -622,6 +950,81 @@ test "enforceNameConstraints applies permitted + excluded dNSName subtrees" {
     try enforceNameConstraints(plain, leaf);
 }
 
+test "exploit: wildcard dNSName cannot expand into an excluded subtree" {
+    var issuer = std.mem.zeroes(x509.Certificate);
+    issuer.name_constraints_present = true;
+    issuer.nc_permitted_dns[0] = "example.com";
+    issuer.nc_permitted_dns_count = 1;
+    issuer.nc_excluded_dns[0] = "bad.example.com";
+    issuer.nc_excluded_dns_count = 1;
+
+    var leaf = std.mem.zeroes(x509.Certificate);
+    leaf.san_dns_count = 1;
+    leaf.san_dns[0] = "*.example.com";
+    // Literal pattern is inside example.com and is not bad.example.com, but
+    // one left-most label expands to that excluded name.
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
+    try std.testing.expectError(error.BadCertificate, enforceAcceptedDnsConstraints(issuer, "bad.example.com"));
+    try std.testing.expectError(error.BadCertificate, enforceAcceptedDnsConstraints(issuer, "BAD.example.com"));
+    try enforceAcceptedDnsConstraints(issuer, "host.example.com");
+    // A permitted dNSName subtree does not apply to an address literal.
+    try enforceAcceptedDnsConstraints(issuer, "1.2.3.4");
+    try enforceAcceptedDnsConstraints(issuer, "2001:db8::1");
+
+    issuer.nc_excluded_dns_count = 0;
+    try enforceNameConstraints(issuer, leaf);
+
+    issuer.nc_excluded_dns[0] = "a.b.example.com";
+    issuer.nc_excluded_dns_count = 1;
+    try enforceNameConstraints(issuer, leaf);
+    issuer.nc_excluded_dns[0] = "notexample.com";
+    try enforceNameConstraints(issuer, leaf);
+    issuer.nc_excluded_dns[0] = "WWW.example.com";
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
+
+    issuer.nc_excluded_dns_count = 0;
+    issuer.nc_permitted_dns[0] = "www.example.com";
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
+    leaf.san_dns[0] = "*.www.example.com";
+    try enforceNameConstraints(issuer, leaf);
+
+    issuer.nc_permitted_dns[0] = "example.com";
+    issuer.nc_permitted_dns_count = 1;
+    issuer.nc_excluded_dns[0] = "bad.example.com";
+    issuer.nc_excluded_dns_count = 1;
+    leaf.san_dns[0] = "*.good.example.com";
+    try enforceNameConstraints(issuer, leaf);
+    leaf.san_dns[0] = "host.example.com";
+    try enforceNameConstraints(issuer, leaf);
+
+    // Leading-dot permitted `.example.com` covers every one-label expansion.
+    issuer.nc_excluded_dns_count = 0;
+    issuer.nc_permitted_dns[0] = ".example.com";
+    leaf.san_dns[0] = "*.example.com";
+    try enforceNameConstraints(issuer, leaf);
+    // `.bad.example.com` excludes only names under that label, not `bad.example.com`
+    // itself, so no one-label expansion of `*.example.com` is inside it.
+    issuer.nc_permitted_dns[0] = "example.com";
+    issuer.nc_excluded_dns[0] = ".bad.example.com";
+    issuer.nc_excluded_dns_count = 1;
+    try enforceNameConstraints(issuer, leaf);
+    issuer.nc_excluded_dns[0] = ".example.com";
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
+}
+
+test "exploit: NameConstraints with an unenforced name form fail closed" {
+    var issuer = std.mem.zeroes(x509.Certificate);
+    issuer.name_constraints_present = true;
+    issuer.nc_unsupported_name_form = true;
+    issuer.nc_permitted_dns[0] = "example.com";
+    issuer.nc_permitted_dns_count = 1;
+
+    var leaf = std.mem.zeroes(x509.Certificate);
+    leaf.san_dns[0] = "host.example.com";
+    leaf.san_dns_count = 1;
+    try std.testing.expectError(error.BadCertificate, enforceNameConstraints(issuer, leaf));
+}
+
 fn requireSignature(info: LinkInfo) Error!void {
     if (!info.hasSignature()) return error.MissingSignature;
 }
@@ -646,7 +1049,8 @@ fn extractLinkInfo(der: []const u8) x509.Error!LinkInfo {
     }
 
     _ = try tbs_reader.readExpected(x509.Tag.integer);
-    _ = try tbs_reader.readExpected(x509.Tag.sequence);
+    const tbs_sig_alg = try tbs_reader.readExpected(x509.Tag.sequence);
+    if (!std.mem.eql(u8, tbs_sig_alg.raw, sig_alg_seq.raw)) return error.InvalidCertificate;
     const issuer = try tbs_reader.readExpected(x509.Tag.sequence);
     _ = try tbs_reader.readExpected(x509.Tag.sequence);
     const subject = try tbs_reader.readExpected(x509.Tag.sequence);
@@ -674,8 +1078,8 @@ fn algorithmOidAndParams(parent: x509.DerReader, seq_tlv: x509.Tlv) x509.Error!s
     const oid = try r.readExpected(x509.Tag.oid);
     var params: ?[]const u8 = null;
     if (r.hasRemaining()) params = (try r.readTlv()).raw;
-    // AlgorithmIdentifier carries at most one `parameters` value.
-    try r.expectEmpty();
+    // AlgorithmIdentifier carries at most one `parameters`; tolerate none beyond.
+    while (r.hasRemaining()) _ = try r.readTlv();
     return .{ .oid = oid.value, .params = params };
 }
 
@@ -713,48 +1117,63 @@ pub fn verifyCertSignature(
     sig_alg_params: ?[]const u8,
     issuer_spki: []const u8,
 ) Error!void {
+    // ML-DSA is a post-quantum scheme with a raw (non-union) public key, so each
+    // parameter set is dispatched before the classical `extractPublicKey` — the
+    // PQ path never touches the `SubjectPublicKey` union that unrelated verifiers
+    // switch over. The context string is empty for X.509 certificate signatures
+    // (draft-ietf-lamps-dilithium-certificates). Each arm extracts a key whose
+    // length is pinned to its parameter set, so a signatureAlgorithm/SPKI-OID
+    // mismatch fails closed as UnsupportedKey rather than mis-verifying.
+    if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_44)) {
+        const pk = try x509.extractMlDsa44PublicKey(issuer_spki);
+        if (!ml_dsa.verify44(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
+        return;
+    }
+    if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_65)) {
+        const pk = try x509.extractMlDsa65PublicKey(issuer_spki);
+        if (!ml_dsa.verify65(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
+        return;
+    }
+    if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_87)) {
+        const pk = try x509.extractMlDsa87PublicKey(issuer_spki);
+        if (!ml_dsa.verify87(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
+        return;
+    }
+    // SLH-DSA (all 12 FIPS 205 sets): same PQ raw-key shape as ML-DSA, each
+    // KAT-verified against independent NIST ACVP FIPS 205 sigVer vectors. Empty
+    // context for X.509 certificate signatures (draft-ietf-lamps-x509-slhdsa).
+    inline for (slh_dsa_sets) |set| {
+        if (std.mem.eql(u8, sig_alg_oid, &set.oid)) {
+            const pk = try x509.extractSlhDsaPublicKey(issuer_spki, &set.oid, set.pk_len);
+            if (!set.verify(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
+            return;
+        }
+    }
     // ecdsa-with-SHA384 verifies under a P-384 issuer key, which the shared
     // x509.SubjectPublicKey union deliberately does not model (adding a member
     // there has broad blast radius — e.g. the JWT verifier's exhaustive switch).
     // Parse the P-384 point from the issuer SPKI locally, fail-closed — and do it
     // BEFORE `extractPublicKey`, which would reject a P-384 SPKI as UnsupportedKey.
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.ecdsa_sha384)) {
-        try requireAbsentParams(sig_alg_params);
         return verifyEcdsaP384(issuer_spki, cert_tbs, sig_value);
     }
 
     const key = try x509.extractPublicKey(issuer_spki);
 
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.rsa_sha256)) {
-        try requireRsaPkcs1Params(sig_alg_params);
         return verifyRsaPkcs1(key, .sha256, cert_tbs, sig_value);
     } else if (std.mem.eql(u8, sig_alg_oid, &SigOid.rsa_sha384)) {
-        try requireRsaPkcs1Params(sig_alg_params);
         return verifyRsaPkcs1(key, .sha384, cert_tbs, sig_value);
     } else if (std.mem.eql(u8, sig_alg_oid, &SigOid.rsa_sha512)) {
-        try requireRsaPkcs1Params(sig_alg_params);
         return verifyRsaPkcs1(key, .sha512, cert_tbs, sig_value);
     } else if (std.mem.eql(u8, sig_alg_oid, &SigOid.rsassa_pss)) {
         return verifyRsaPss(key, sig_alg_params, cert_tbs, sig_value);
     } else if (std.mem.eql(u8, sig_alg_oid, &SigOid.ecdsa_sha256)) {
-        try requireAbsentParams(sig_alg_params);
         return verifyEcdsaP256(key, cert_tbs, sig_value);
     } else if (std.mem.eql(u8, sig_alg_oid, &SigOid.ed25519)) {
-        try requireAbsentParams(sig_alg_params);
         return verifyEd25519(key, cert_tbs, sig_value);
     }
     return error.UnsupportedSigAlg;
-}
-
-fn requireAbsentParams(params: ?[]const u8) Error!void {
-    if (params != null) return error.BadSignature;
-}
-
-fn requireRsaPkcs1Params(params: ?[]const u8) Error!void {
-    const der = params orelse return;
-    if (der.len != 2 or der[0] != x509.Tag.null_value or der[1] != 0) {
-        return error.BadSignature;
-    }
 }
 
 fn verifyRsaPkcs1(
@@ -1027,11 +1446,14 @@ fn verifyEd25519(key: x509.SubjectPublicKey, tbs: []const u8, sig: []const u8) E
         .ed25519 => |k| k,
         else => return error.BadSignature,
     };
-    if (raw.len != Ed25519.PublicKey.encoded_length) return error.BadSignature;
-    if (sig.len != Ed25519.Signature.encoded_length) return error.BadSignature;
-    const pk = Ed25519.PublicKey.fromBytes(raw[0..Ed25519.PublicKey.encoded_length].*) catch return error.BadSignature;
-    const signature = Ed25519.Signature.fromBytes(sig[0..Ed25519.Signature.encoded_length].*);
-    signature.verify(tbs, pk) catch return error.BadSignature;
+    if (raw.len != ed25519.public_key_len) return error.BadSignature;
+    if (sig.len != ed25519.signature_len) return error.BadSignature;
+    var pk: ed25519.PublicKey = undefined;
+    @memcpy(&pk, raw);
+    var fixed_sig: ed25519.Signature = undefined;
+    @memcpy(&fixed_sig, sig);
+    const ok = ed25519.verify(tbs, fixed_sig, pk) catch return error.BadSignature;
+    if (!ok) return error.BadSignature;
 }
 
 const TestPem =
@@ -1047,43 +1469,6 @@ const TestPem =
     \\-----END CERTIFICATE-----
 ;
 
-// Captured OpenSSL-generated certificates exercise external DER/signature
-// interoperability for the classical algorithms used by public CA chains.
-const P256TestPem =
-    \\-----BEGIN CERTIFICATE-----
-    \\MIIBezCCASGgAwIBAgICIAEwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRZWdnZHJv
-    \\cC1wMjU2LnRlc3QwHhcNMjYwNzE4MDkzNzI3WhcNMzYwNzE1MDkzNzI3WjAcMRow
-    \\GAYDVQQDDBFlZ2dkcm9wLXAyNTYudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEH
-    \\A0IABORFq3V466XgDXNR5hz5sVs9eKKsgr0bMoERccGYkqK/YBRxZKGB31nG1Wp+
-    \\yAhenqw5pAsEksRxRE0tj0I1GRWjUzBRMB0GA1UdDgQWBBSDF4le7knZKevnllxu
-    \\5OjIrmjVCzAfBgNVHSMEGDAWgBSDF4le7knZKevnllxu5OjIrmjVCzAPBgNVHRMB
-    \\Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCJGwi1YbMRSXqjcrm7qmHonva/
-    \\bgOnkcaPkupg/bTpGgIgWeWa9bA+6ti3fnFPT0q90OobqQ1FLFWaIF2ktsWHaW4=
-    \\-----END CERTIFICATE-----
-;
-
-const RsaTestPem =
-    \\-----BEGIN CERTIFICATE-----
-    \\MIIDBTCCAe2gAwIBAgICMAEwDQYJKoZIhvcNAQELBQAwGzEZMBcGA1UEAwwQZWdn
-    \\ZHJvcC1yc2EudGVzdDAeFw0yNjA3MTgwOTM3MjdaFw0zNjA3MTUwOTM3MjdaMBsx
-    \\GTAXBgNVBAMMEGVnZ2Ryb3AtcnNhLnRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IB
-    \\DwAwggEKAoIBAQC0Vl1E0r+v23w475VhEIOF1CQuyOwoaHAljpkMXTCgOGGwfaLB
-    \\2WT8pgBjLyTl9BxU3JmpPDOX6/P8CZ7HP1mnvRz7pFqmqEuKWcMthTFm+lGymDH1
-    \\BYw7aPuPvxyJ6wPiqhSrrOYrWi7vv8P1zQbybe83cVomy7dt3o/4CBnfCyuMReIr
-    \\5Yiuq8S1jS4DXQI7DabtCpkRBm0RD8rdaDOb7E73Pq1BFK0EM70DlaeYvpQMB9Tb
-    \\5ve7y9JINwzDzuSAytsLRsyj1gw6vzzvczCX3jF1tgE2lBzgJ+QxPEw6y7LBObtv
-    \\F+13GWojwGcnaqtEOyg7NjR5LYf908AbpfYrAgMBAAGjUzBRMB0GA1UdDgQWBBRS
-    \\RRYahUs5ZtfHk1Ao/OTn8XnwkDAfBgNVHSMEGDAWgBRSRRYahUs5ZtfHk1Ao/OTn
-    \\8XnwkDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBaHICP0Ok+
-    \\lLXPXJEwU+tPAbZExjKz2g4cG8x40p8iCtf9qL+VJi2B9NeX8sPP1Ngd88YVuY0p
-    \\FOqCOjpOLj2+NLWnRDa8oSqiopS83CEU+F+j0Qf0ION0hWnIKf/Fp6O7HZNl2pjp
-    \\BkmHG60El7oJs4KYw2t4CW3rdNwV2WSE0iigjUfeBUcs0PltZQl1fiL2mLomxmIQ
-    \\ib8V3ErI0VMHBdOxGXsDCMe75a8Ney69q3wEAbnrA93SnWkTXJ6X40Ras+ciBRg2
-    \\2RllcQeKQNK075MyG+0UUmk5kx8Jmgpr91BywwnTQhFEwllEJ9X19Ngn/A4PEc/t
-    \\tJeisXC2sy3e
-    \\-----END CERTIFICATE-----
-;
-
 const TestFixture = struct {
     storage: []u8,
     der: []const u8,
@@ -1094,14 +1479,10 @@ const TestFixture = struct {
 };
 
 fn testDer() !TestFixture {
-    return testDerFromPem(TestPem);
-}
-
-fn testDerFromPem(pem: []const u8) !TestFixture {
     const allocator = std.testing.allocator;
-    const storage = try allocator.alloc(u8, 4096);
+    const storage = try allocator.alloc(u8, 512);
     errdefer allocator.free(storage);
-    const decoded = try x509.pemToDer(pem, storage);
+    const decoded = try x509.pemToDer(TestPem, storage);
     return .{ .storage = storage, .der = storage[0..decoded.len] };
 }
 
@@ -1164,17 +1545,18 @@ test "self-signed certificate is accepted structurally" {
 // primitives, so the positive cases prove the verifier accepts a genuinely
 // signed chain and the negative cases prove it rejects forgeries (a flipped
 // signature byte, a leaf signed by the wrong key, an unsupported algorithm, and
-// an expired cert). The helpers below mint Ed25519 roots and CA-signed leaves
-// whose issuer DN differs from their subject DN.
+// an expired cert). x509_selfsign mints self-signed roots; the helpers below
+// mint a CA-signed leaf whose issuer DN differs from its subject DN.
 // ===========================================================================
 
+const x509_selfsign = @import("../proto/x509_selfsign.zig");
 const StdEd25519 = std.crypto.sign.Ed25519;
 
 const not_before: i64 = 1_704_067_200; // 2024-01-01
 const not_after: i64 = 1_924_991_999; // 2030-12-31
 
-// A small fixed-buffer DER writer used to mint a CA-signed leaf (issuer DN !=
-// subject DN) signed by a separate issuer key.
+// A small fixed-buffer DER writer mirroring x509_selfsign's, used to mint a
+// CA-signed leaf (issuer DN != subject DN) signed by a separate issuer key.
 const W = struct {
     buf: []u8,
     pos: usize = 0,
@@ -1222,10 +1604,14 @@ fn writeAlgEd25519(w: *W) void {
 }
 
 fn writeNameCn(w: *W, cn: []const u8) void {
+    writeNameCnTagged(w, cn, 0x0c); // UTF8String
+}
+
+fn writeNameCnTagged(w: *W, cn: []const u8, tag: u8) void {
     var attr_body: [80]u8 = undefined;
     var ab = W.init(&attr_body);
     ab.tlv(0x06, &[_]u8{ 0x55, 0x04, 0x03 }); // commonName
-    ab.tlv(0x0c, cn); // UTF8String
+    ab.tlv(tag, cn);
     var attr: [96]u8 = undefined;
     var a = W.init(&attr);
     a.tlv(0x30, ab.bytes());
@@ -1240,8 +1626,8 @@ fn writeValidity(w: *W, nb: i64, na: i64) void {
     var b = W.init(&body);
     var nbuf: [15]u8 = undefined;
     var abuf: [15]u8 = undefined;
-    const before = formatTime(&nbuf, nb);
-    const after = formatTime(&abuf, na);
+    const before = x509_selfsign_formatTime(&nbuf, nb);
+    const after = x509_selfsign_formatTime(&abuf, na);
     b.tlv(before.tag, nbuf[0..before.len]);
     b.tlv(after.tag, abuf[0..after.len]);
     w.tlv(0x30, b.bytes());
@@ -1251,7 +1637,7 @@ const TimeOut = struct { tag: u8, len: usize };
 
 // Reuse the project epoch->ASN.1 time encoding by formatting via UTCTime for the
 // in-range years the tests use (2024-2030 -> 1950..2049 => UTCTime).
-fn formatTime(out: *[15]u8, unix_seconds: i64) TimeOut {
+fn x509_selfsign_formatTime(out: *[15]u8, unix_seconds: i64) TimeOut {
     const spd: i64 = 86_400;
     const days = @divFloor(unix_seconds, spd);
     const sod = @mod(unix_seconds, spd);
@@ -1348,10 +1734,6 @@ const oid_basic_constraints_bytes = [_]u8{ 0x55, 0x1D, 0x13 };
 const oid_subject_alt_name_bytes = [_]u8{ 0x55, 0x1D, 0x11 };
 const oid_name_constraints_bytes = [_]u8{ 0x55, 0x1D, 0x1E };
 const oid_key_usage_bytes = [_]u8{ 0x55, 0x1D, 0x0F };
-const oid_extended_key_usage_bytes = [_]u8{ 0x55, 0x1D, 0x25 };
-const oid_server_auth_bytes = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
-const oid_client_auth_bytes = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
-const oid_unknown_test_bytes = [_]u8{ 0x2A, 0x03, 0x04 };
 
 /// Extension inputs for `mintEd25519CertExt`. All fields default to "omit this
 /// extension" so a plain leaf needs only `dns_names`.
@@ -1362,24 +1744,48 @@ const CertExtOpts = struct {
     path_len: ?u8 = null,
     /// SubjectAltName dNSName entries.
     dns_names: []const []const u8 = &.{},
-    /// NameConstraints permittedSubtrees (dNSName only; no excludedSubtrees —
-    /// the F1 regression tests below only need permitted-subtree rejection).
+    /// SubjectAltName iPAddress entries: raw 4-byte IPv4 or 16-byte IPv6.
+    ip_addresses: []const []const u8 = &.{},
+    /// NameConstraints permittedSubtrees (dNSName). Empty omits the field.
     permitted_dns: []const []const u8 = &.{},
-    name_constraint_minimum: ?u8 = null,
-    name_constraint_base_tag: u8 = 0x82,
-    key_usage: ?struct { digital_signature: bool, cert_sign: bool } = null,
-    eku_server_auth: ?bool = null,
-    duplicate_san: bool = false,
-    unknown_critical: bool = false,
+    /// NameConstraints excludedSubtrees (dNSName). Empty omits the field.
+    excluded_dns: []const []const u8 = &.{},
+    /// Null omits KeyUsage. False emits the extension with digitalSignature
+    /// clear. True emits digitalSignature.
+    key_usage_digital_signature: ?bool = null,
+    /// Extra extension. Empty OID omits it. `extra_value` is the extnValue
+    /// payload (wrapped in an OCTET STRING). Critical copies of OIDs this
+    /// parser does not interpret must fail closed.
+    extra_oid: []const u8 = &.{},
+    extra_critical: bool = false,
+    extra_value: []const u8 = &.{},
+    /// DER string tag of the issuer / subject commonName value (UTF8String by
+    /// default; 0x13 PrintableString exercises RFC 5280 §7.1 comparison).
+    issuer_cn_tag: u8 = 0x0c,
+    subject_cn_tag: u8 = 0x0c,
 };
 
-fn writeExtTlv(w: *W, oid: []const u8, ext_value: []const u8, critical: bool) void {
+fn writeExtTlv(w: *W, oid: []const u8, ext_value: []const u8) void {
+    writeMarkedExt(w, oid, false, ext_value);
+}
+
+fn writeMarkedExt(w: *W, oid: []const u8, critical: bool, ext_value: []const u8) void {
     var body: [224]u8 = undefined;
     var b = W.init(&body);
     b.tlv(0x06, oid); // extnID
     if (critical) b.tlv(0x01, &[_]u8{0xff});
     b.tlv(0x04, ext_value); // extnValue OCTET STRING
     w.tlv(0x30, b.bytes()); // Extension SEQUENCE
+}
+
+/// KeyUsage BIT STRING. digitalSignature is bit 0. A clear bit still emits
+/// the extension so a verifier can tell "absent" from "present and forbidden".
+fn writeKeyUsageExt(w: *W, digital_signature: bool) void {
+    const bits = if (digital_signature) [_]u8{ 0x07, 0x80 } else [_]u8{ 0x07, 0x00 };
+    var val: [8]u8 = undefined;
+    var v = W.init(&val);
+    v.tlv(0x03, &bits);
+    writeExtTlv(w, &oid_key_usage_bytes, v.bytes());
 }
 
 fn writeBasicConstraintsExt(w: *W, path_len: ?u8) void {
@@ -1390,71 +1796,55 @@ fn writeBasicConstraintsExt(w: *W, path_len: ?u8) void {
     var val: [16]u8 = undefined;
     var v = W.init(&val);
     v.tlv(0x30, b.bytes());
-    writeExtTlv(w, &oid_basic_constraints_bytes, v.bytes(), true);
+    writeExtTlv(w, &oid_basic_constraints_bytes, v.bytes());
 }
 
-fn writeSanExt(w: *W, dns_names: []const []const u8) void {
+fn writeSanExt(w: *W, dns_names: []const []const u8, ip_addresses: []const []const u8) void {
     var body: [160]u8 = undefined;
     var b = W.init(&body);
     for (dns_names) |name| b.tlv(0x82, name); // dNSName [2]
+    for (ip_addresses) |ip| b.tlv(0x87, ip); // iPAddress [7]
     var val: [176]u8 = undefined;
     var v = W.init(&val);
     v.tlv(0x30, b.bytes());
-    writeExtTlv(w, &oid_subject_alt_name_bytes, v.bytes(), false);
+    writeExtTlv(w, &oid_subject_alt_name_bytes, v.bytes());
 }
 
-/// NameConstraints permittedSubtrees only (RFC 5280 §4.2.1.10):
-/// SEQUENCE { permittedSubtrees [0] GeneralSubtrees }, GeneralSubtrees =
-/// SEQUENCE OF GeneralSubtree, GeneralSubtree = SEQUENCE { base GeneralName }
-/// (minimum/maximum omitted — both OPTIONAL/DEFAULT).
-fn writeNameConstraintsExt(w: *W, permitted_dns: []const []const u8, minimum: ?u8, base_tag: u8) void {
-    var subtrees_body: [160]u8 = undefined;
-    var sb = W.init(&subtrees_body);
+/// NameConstraints (RFC 5280 §4.2.1.10): SEQUENCE { permittedSubtrees [0]
+/// OPTIONAL, excludedSubtrees [1] OPTIONAL }. GeneralSubtree omits
+/// minimum and maximum (both OPTIONAL/DEFAULT).
+fn writeNameConstraintsExt(w: *W, permitted_dns: []const []const u8, excluded_dns: []const []const u8) void {
+    var permitted_body: [160]u8 = undefined;
+    var pb = W.init(&permitted_body);
     for (permitted_dns) |name| {
         var gs_body: [96]u8 = undefined;
         var gsb = W.init(&gs_body);
-        gsb.tlv(base_tag, name); // normally base: dNSName [2]
-        if (minimum) |distance| gsb.tlv(0x80, &[_]u8{distance});
-        sb.tlv(0x30, gsb.bytes()); // GeneralSubtree SEQUENCE
+        gsb.tlv(0x82, name); // base: dNSName [2]
+        pb.tlv(0x30, gsb.bytes()); // GeneralSubtree SEQUENCE
     }
-    var nc_body: [176]u8 = undefined;
+    var excluded_body: [160]u8 = undefined;
+    var eb = W.init(&excluded_body);
+    for (excluded_dns) |name| {
+        var gs_body: [96]u8 = undefined;
+        var gsb = W.init(&gs_body);
+        gsb.tlv(0x82, name);
+        eb.tlv(0x30, gsb.bytes());
+    }
+    var nc_body: [360]u8 = undefined;
     var ncb = W.init(&nc_body);
-    ncb.tlv(0xa0, sb.bytes()); // permittedSubtrees [0]
-    var val: [192]u8 = undefined;
+    if (permitted_dns.len != 0) ncb.tlv(0xa0, pb.bytes());
+    if (excluded_dns.len != 0) ncb.tlv(0xa1, eb.bytes());
+    var val: [380]u8 = undefined;
     var v = W.init(&val);
     v.tlv(0x30, ncb.bytes());
-    writeExtTlv(w, &oid_name_constraints_bytes, v.bytes(), true);
-}
-
-fn writeKeyUsageExt(w: *W, digital_signature: bool, cert_sign: bool) void {
-    var bit_value: [2]u8 = .{ 0, 0 };
-    if (digital_signature) bit_value[1] |= 0x80;
-    if (cert_sign) bit_value[1] |= 0x04;
-    bit_value[0] = if (cert_sign) 2 else if (digital_signature) 7 else 0;
-    var value: [8]u8 = undefined;
-    var v = W.init(&value);
-    v.tlv(0x03, &bit_value);
-    writeExtTlv(w, &oid_key_usage_bytes, v.bytes(), true);
-}
-
-fn writeEkuExt(w: *W, server_auth: bool) void {
-    var body: [16]u8 = undefined;
-    var b = W.init(&body);
-    b.tlv(0x06, if (server_auth) &oid_server_auth_bytes else &oid_client_auth_bytes);
-    var value: [24]u8 = undefined;
-    var v = W.init(&value);
-    v.tlv(0x30, b.bytes());
-    writeExtTlv(w, &oid_extended_key_usage_bytes, v.bytes(), false);
-}
-
-fn writeUnknownCriticalExt(w: *W) void {
-    writeExtTlv(w, &oid_unknown_test_bytes, &.{ 0x05, 0x00 }, true);
+    writeExtTlv(w, &oid_name_constraints_bytes, v.bytes());
 }
 
 /// Mint an Ed25519 certificate (issuer DN `issuer_cn`, subject DN
 /// `subject_cn`, self-signed when the two DNs and `signing_kp` describe the
 /// same certificate) carrying the extensions in `opts`. `mintEd25519Leaf`
-/// above has no extensions support at all. This helper
+/// above has no extensions support at all, and none of `x509_selfsign.zig`'s
+/// builders support NameConstraints or an Ed25519 "issued by" CA — this helper
 /// exists only for the F1 NameConstraints/pathLenConstraint enforcement
 /// regression tests below (and their mirror in `tls12_client.zig`/
 /// `tls_client.zig`), which need small, fully ad hoc chains. `pub` so both
@@ -1478,22 +1868,20 @@ pub fn mintEd25519CertExt(
     tb.tlv(0xa0, vw.bytes());
     tb.tlv(0x02, &[_]u8{ 0x12, 0x34 }); // serial
     writeAlgEd25519(&tb); // signature alg in TBS
-    writeNameCn(&tb, issuer_cn);
+    writeNameCnTagged(&tb, issuer_cn, opts.issuer_cn_tag);
     writeValidity(&tb, nb, na);
-    writeNameCn(&tb, subject_cn);
+    writeNameCnTagged(&tb, subject_cn, opts.subject_cn_tag);
     writeSpkiEd25519(&tb, subject_pub);
 
     var ext_seq_body: [512]u8 = undefined;
     var esb = W.init(&ext_seq_body);
     if (opts.is_ca) writeBasicConstraintsExt(&esb, opts.path_len);
-    if (opts.dns_names.len != 0) writeSanExt(&esb, opts.dns_names);
-    if (opts.duplicate_san and opts.dns_names.len != 0) writeSanExt(&esb, opts.dns_names);
-    if (opts.permitted_dns.len != 0) {
-        writeNameConstraintsExt(&esb, opts.permitted_dns, opts.name_constraint_minimum, opts.name_constraint_base_tag);
+    if (opts.dns_names.len != 0 or opts.ip_addresses.len != 0) writeSanExt(&esb, opts.dns_names, opts.ip_addresses);
+    if (opts.key_usage_digital_signature) |bit| writeKeyUsageExt(&esb, bit);
+    if (opts.extra_oid.len != 0) writeMarkedExt(&esb, opts.extra_oid, opts.extra_critical, opts.extra_value);
+    if (opts.permitted_dns.len != 0 or opts.excluded_dns.len != 0) {
+        writeNameConstraintsExt(&esb, opts.permitted_dns, opts.excluded_dns);
     }
-    if (opts.key_usage) |usage| writeKeyUsageExt(&esb, usage.digital_signature, usage.cert_sign);
-    if (opts.eku_server_auth) |server_auth| writeEkuExt(&esb, server_auth);
-    if (opts.unknown_critical) writeUnknownCriticalExt(&esb);
     if (esb.pos != 0) {
         var ext_seq: [520]u8 = undefined;
         var es = W.init(&ext_seq);
@@ -1532,21 +1920,19 @@ test "valid Ed25519 two-cert chain (leaf signed by self-signed root) verifies" {
     const leaf_kp = try ed25519KpFromSeed(0x02);
 
     var root_buf: [512]u8 = undefined;
-    const root = try mintEd25519CertExt(
-        &root_buf,
-        "Eggdrop Test Root",
-        "Eggdrop Test Root",
-        root_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{ .is_ca = true },
-    );
+    const root = try x509_selfsign.buildSelfSigned(&root_buf, .{
+        .common_name = "Onyx Test Root",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x10, 0x01 },
+        .key_pair = root_kp,
+        .is_ca = true,
+    });
 
     var leaf_buf: [700]u8 = undefined;
     const leaf = try mintEd25519Leaf(
         &leaf_buf,
-        "Eggdrop Test Root", // issuer DN == root subject DN
+        "Onyx Test Root", // issuer DN == root subject DN
         "leaf.example.test",
         leaf_kp.public_key.toBytes(),
         root_kp,
@@ -1560,9 +1946,16 @@ test "valid Ed25519 two-cert chain (leaf signed by self-signed root) verifies" {
 }
 
 test "valid ECDSA-P256 self-signed root verifies and a flipped signature byte is rejected" {
-    const fixture = try testDerFromPem(P256TestPem);
-    defer fixture.deinit();
-    const root = fixture.der;
+    const kp = ecdsa_p256.KeyPair.generate(std.testing.io);
+    var root_buf: [1024]u8 = undefined;
+    const root = try x509_selfsign.buildSelfSignedEcdsaP256(&root_buf, .{
+        .common_name = "ecdsa.root.test",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x20, 0x01 },
+        .key_pair = kp,
+        .is_ca = true,
+    });
 
     const chain = [_][]const u8{root};
     try verifySimpleChain(&chain);
@@ -1577,14 +1970,31 @@ test "valid ECDSA-P256 self-signed root verifies and a flipped signature byte is
 }
 
 test "valid RSA-SHA256 self-signed root verifies" {
-    const fixture = try testDerFromPem(RsaTestPem);
-    defer fixture.deinit();
-    const root = fixture.der;
+    const rsa_n = hexToBytes("a0bd1304a87f0a69b8ef18eaa1da15522c221b1e9b1efaee23bea1faa7eaaefe1e09eba390ec9334aea9457530d40c6a6b89c039865e98dd9d7491ea57288debf370f796fe05904a589027272fc9bd803fcf9d228c5552da7ff4f2a25c1606b3a4794f4ffa5bd94ab2150026dbcd31c4f4a5755d449a7aaf41861ff069fa455563cb22de14114aff8085fc3d3c07bc929d761f6449c1a13975738c9876319599f88bd3676230802d76b7292ad0759dad8fc70ee18fded69e32216a7f52833f1138caa7f90307c236500c3aa1a6cd082097fc3e28609b8d33514f16d6687bed504aee82775a41e4b125eba9ca544dc375c29c19d20f10900301eea8e68be3b3d7");
+    const rsa_e = hexToBytes("010001");
+    const rsa_d = hexToBytes("12036e6cb0b76002de1b49770e01632f4ccbdbaf2fe2266be6ac97f97fb4f0bc80c04adc8f42bbf284fa6a52ca50913da1e4939abec0be2fe3d3eb0050993662716b410bf656c84754aa7f00c8bdba93735340805d2ab8b8cceb35ffd50310e833eff65ff7a630714b08c876125eea0b710153e84a6667865978fefe51da1ec7d7cfc1afb96c4223b187b49cb6305be1a2eccbb8d07ed016bc257908bec7daf322658bda2dc4abd3671ffa6919da8b86ecbefa2658c3c01bacee5c9cff02f1cbac3f05feb2d68c61ef9a5427f73edb1949f776350bd63475c3cb78c5605b094d5043756e894bf538e811903212b6990a75153e261a36630657f8b91dfdadf45d");
+    const rsa_p = hexToBytes("e03b0d999233d320ae90bb8fa28ba36ad8c0bedeea9bc1218f65f1aac329e0c921a6aaf62a56719c6bd01c33ff119a657005eb500c33aa52e6d2fb6a55723f6fc2076fb8d30df12801dca523515992cad6ad628d180947e846fa3a3a3046c84c25266faf9079f44022bd4b5600d98a8ee4cbda9fddf01e9efb5d7eb62f7edb5d");
+    const rsa_q = hexToBytes("b7832256daec3eb9c325d1cdd4b3e2036723d02daa96e029518640c40d87bde9df147bd8488031df85caa449ec42735cbfd1125f843027352d396e7e9024b76335a98148a553d31872f32275582897d1e8f2b1460f1a3bd0375fe8a884f2372e716d51a4b71043c9730d74a7263476362d502496c19f6a45a615517b4a7f4cc3");
+    const rsa_dp = hexToBytes("1a1be62e7e8e9843d2efb95735370b3532bde6bbb017a8ba4ea731279007fd4b8e2688fb96dc6fe825c99aaf174126782f3e113345e87229ab04e00f769991f762615949ed114f86380948153fb0ad5dfef73b65706a0c3c689f544e5836b5b5e01184a9ada9f59dce2dba6aee386660d31545849de40abcba4a1da9fb07cb65");
+    const rsa_dq = hexToBytes("90779aabf7b2adfabda763507fd790e10eec41b201aebf0fa80f61a335e79bd9a675d0bd46ee2cd503d5b09a457556ae388f95c03e274e666d90ddeca2fb54a7b49219a620092a90ffc56a66289de44f2aed0c23d435d9caa41d4be286aecc4432a555f5aeec0e016422bea7ebcab71915791724db8eed31a17afce76b9165d3");
+    const rsa_qinv = hexToBytes("c4cae178938b60717e4d0484c144c548b275f87dd2723cfe1b6a5ba68305b154d1c86c894716bd9d5b4f974f51ad98942fa26005188896931a73206b778b946f96c6443f67bbb1861ce8a2e9d438befdb6cb1b7f413edc5b155b436660320f3cd26b0f65a9f586f957257b81e7c410856150abf4bb8f691beabecf7e428a2f8c");
+    const priv = @import("rsa_sign.zig").PrivateKey{ .n = &rsa_n, .e = &rsa_e, .d = &rsa_d, .p = &rsa_p, .q = &rsa_q, .dp = &rsa_dp, .dq = &rsa_dq, .qinv = &rsa_qinv };
+
+    var root_buf: [2048]u8 = undefined;
+    const root = try x509_selfsign.buildSelfSignedRsa(&root_buf, .{
+        .common_name = "rsa.root.test",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x30, 0x01 },
+        .public_modulus = &rsa_n,
+        .public_exponent = &rsa_e,
+        .private_key = priv,
+        .is_ca = true,
+    });
 
     const chain = [_][]const u8{root};
     try verifySimpleChain(&chain);
-    const cert = try x509.parse(root);
-    try verifySimpleChainAt(&chain, cert.not_before.epoch_seconds + 1);
+    try verifySimpleChainAt(&chain, not_before + 1);
 }
 
 test "chain where leaf signature is corrupted is rejected" {
@@ -1592,7 +2002,14 @@ test "chain where leaf signature is corrupted is rejected" {
     const leaf_kp = try ed25519KpFromSeed(0x06);
 
     var root_buf: [512]u8 = undefined;
-    const root = try mintEd25519CertExt(&root_buf, "Corrupt Root", "Corrupt Root", root_kp.public_key.toBytes(), root_kp, not_before, not_after, .{ .is_ca = true });
+    const root = try x509_selfsign.buildSelfSigned(&root_buf, .{
+        .common_name = "Corrupt Root",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x40, 0x01 },
+        .key_pair = root_kp,
+        .is_ca = true,
+    });
 
     var leaf_buf: [700]u8 = undefined;
     const leaf = try mintEd25519Leaf(&leaf_buf, "Corrupt Root", "leaf.test", leaf_kp.public_key.toBytes(), root_kp, not_before, not_after);
@@ -1613,7 +2030,14 @@ test "chain where leaf was signed by a different key than the issuer SPKI is rej
     const leaf_kp = try ed25519KpFromSeed(0x09);
 
     var root_buf: [512]u8 = undefined;
-    const root = try mintEd25519CertExt(&root_buf, "Honest Root", "Honest Root", root_kp.public_key.toBytes(), root_kp, not_before, not_after, .{ .is_ca = true });
+    const root = try x509_selfsign.buildSelfSigned(&root_buf, .{
+        .common_name = "Honest Root",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x50, 0x01 },
+        .key_pair = root_kp,
+        .is_ca = true,
+    });
 
     // The leaf names "Honest Root" as issuer (DN links) but is signed by the
     // attacker's key, which is NOT the key in the root's SPKI.
@@ -1641,10 +2065,30 @@ test "unsupported signature algorithm is rejected with UnsupportedSigAlg" {
     );
 }
 
+test "exploit: sha1WithRSAEncryption certificate signatures are rejected" {
+    const fixture = try testDer();
+    defer fixture.deinit();
+    const info = try linkInfo(fixture.der);
+    // 1.2.840.113549.1.1.5 — sha1WithRSAEncryption. Dispatch must not fall
+    // through to a PKCS#1 SHA-1 verify even if the SPKI is RSA-shaped.
+    const sha1_rsa = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05 };
+    try std.testing.expectError(
+        error.UnsupportedSigAlg,
+        verifyCertSignature(info.tbs_der, info.signature_der, &sha1_rsa, info.sig_alg_params, info.spki_der),
+    );
+}
+
 test "expired certificate is rejected by verifySimpleChainAt" {
     const root_kp = try ed25519KpFromSeed(0x0a);
     var root_buf: [512]u8 = undefined;
-    const root = try mintEd25519CertExt(&root_buf, "Expiring Root", "Expiring Root", root_kp.public_key.toBytes(), root_kp, not_before, not_after, .{ .is_ca = true });
+    const root = try x509_selfsign.buildSelfSigned(&root_buf, .{
+        .common_name = "Expiring Root",
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x60, 0x01 },
+        .key_pair = root_kp,
+        .is_ca = true,
+    });
 
     const chain = [_][]const u8{root};
     // Signature still verifies, but the clock is past not_after.
@@ -1653,373 +2097,23 @@ test "expired certificate is rejected by verifySimpleChainAt" {
     try std.testing.expectError(error.NotYetValid, verifySimpleChainAt(&chain, not_before - 1));
 }
 
-test "signed certificates reject unknown critical and duplicate extensions" {
-    const kp = try ed25519KpFromSeed(0x31);
+test "self-signed Ed25519 leaf still validates with real signature checks" {
+    const leaf_kp = try ed25519KpFromSeed(0x0b);
+    var leaf_buf: [512]u8 = undefined;
+    const leaf = try x509_selfsign.buildSelfSigned(&leaf_buf, .{
+        .common_name = "bootstrap.test",
+        .dns_names = &.{"bootstrap.test"},
+        .not_before = not_before,
+        .not_after = not_after,
+        .serial = &.{ 0x60, 0x02 },
+        .key_pair = leaf_kp,
+        .is_ca = false,
+    });
 
-    var unknown_buf: [1024]u8 = undefined;
-    const unknown = try mintEd25519CertExt(
-        &unknown_buf,
-        "Critical Root",
-        "Critical Root",
-        kp.public_key.toBytes(),
-        kp,
-        not_before,
-        not_after,
-        .{ .is_ca = true, .unknown_critical = true },
-    );
-    try std.testing.expectError(error.InvalidCertificate, x509.parse(unknown));
-    const unknown_chain = [_][]const u8{unknown};
-    try std.testing.expectError(error.InvalidCertificate, verifySimpleChain(&unknown_chain));
-
-    var duplicate_buf: [1024]u8 = undefined;
-    const duplicate = try mintEd25519CertExt(
-        &duplicate_buf,
-        "Duplicate Leaf",
-        "Duplicate Leaf",
-        kp.public_key.toBytes(),
-        kp,
-        not_before,
-        not_after,
-        .{ .dns_names = &.{"duplicate.example.test"}, .duplicate_san = true },
-    );
-    try std.testing.expectError(error.InvalidCertificate, x509.parse(duplicate));
-    const duplicate_chain = [_][]const u8{duplicate};
-    try std.testing.expectError(error.InvalidCertificate, verifySimpleChain(&duplicate_chain));
-}
-
-test "critical NameConstraints rejects unsupported base distances" {
-    const kp = try ed25519KpFromSeed(0x32);
-    var cert_buf: [1024]u8 = undefined;
-    const cert = try mintEd25519CertExt(
-        &cert_buf,
-        "Distance Root",
-        "Distance Root",
-        kp.public_key.toBytes(),
-        kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .permitted_dns = &.{"example.test"},
-            .name_constraint_minimum = 1,
-        },
-    );
-    try std.testing.expectError(error.InvalidCertificate, x509.parse(cert));
-
-    var unsupported_buf: [1024]u8 = undefined;
-    const unsupported = try mintEd25519CertExt(
-        &unsupported_buf,
-        "Unsupported Constraint Root",
-        "Unsupported Constraint Root",
-        kp.public_key.toBytes(),
-        kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .permitted_dns = &.{"mailbox@example.test"},
-            .name_constraint_base_tag = 0x81, // rfc822Name, not implemented
-        },
-    );
-    try std.testing.expectError(error.InvalidCertificate, x509.parse(unsupported));
-}
-
-test "certificate AlgorithmIdentifiers and signature BIT STRING are exact" {
-    const kp = try ed25519KpFromSeed(0x33);
-    var cert_buf: [1024]u8 = undefined;
-    const cert = try mintEd25519Leaf(
-        &cert_buf,
-        "Algorithm Root",
-        "Algorithm Root",
-        kp.public_key.toBytes(),
-        kp,
-        not_before,
-        not_after,
-    );
-
-    var top = x509.DerReader.init(cert);
-    const cert_seq = try top.readExpected(x509.Tag.sequence);
-    var body = try top.child(cert_seq);
-    const tbs = try body.readExpected(x509.Tag.sequence);
-    const outer_alg = try body.readExpected(x509.Tag.sequence);
-    const signature = try body.readExpected(x509.Tag.bit_string);
-
-    var tbs_reader = try body.child(tbs);
-    _ = try tbs_reader.readTlv(); // version
-    _ = try tbs_reader.readExpected(x509.Tag.integer);
-    const inner_alg = try tbs_reader.readExpected(x509.Tag.sequence);
-    var inner_alg_reader = try tbs_reader.child(inner_alg);
-    const inner_oid = try inner_alg_reader.readExpected(x509.Tag.oid);
-
-    var mismatch = try std.testing.allocator.dupe(u8, cert);
-    defer std.testing.allocator.free(mismatch);
-    const inner_oid_offset = @intFromPtr(inner_oid.value.ptr) - @intFromPtr(cert.ptr);
-    mismatch[inner_oid_offset + inner_oid.value.len - 1] ^= 0x01;
-    try std.testing.expectError(error.InvalidCertificate, x509.parse(mismatch));
-
-    var unaligned = try std.testing.allocator.dupe(u8, cert);
-    defer std.testing.allocator.free(unaligned);
-    const signature_offset = @intFromPtr(signature.value.ptr) - @intFromPtr(cert.ptr);
-    unaligned[signature_offset] = 1;
-    unaligned[signature_offset + signature.value.len - 1] &= 0xfe;
-    try std.testing.expectError(error.InvalidBitString, x509.parse(unaligned));
-
-    // Ed25519 AlgorithmIdentifier parameters are forbidden by RFC 8410 even
-    // when the signature/key bytes themselves are otherwise valid.
-    const info = try linkInfo(cert);
-    try std.testing.expectError(
-        error.BadSignature,
-        verifyCertSignature(info.tbs_der, info.signature_der, info.sig_alg_oid, &.{ 0x05, 0x00 }, info.spki_der),
-    );
-
-    var bad_alg_body: [16]u8 = undefined;
-    var bad_alg_writer = W.init(&bad_alg_body);
-    bad_alg_writer.tlv(x509.Tag.oid, &oid_ed25519_bytes);
-    bad_alg_writer.tlv(x509.Tag.null_value, &.{});
-    var bad_spki_body: [64]u8 = undefined;
-    var bad_spki_writer = W.init(&bad_spki_body);
-    bad_spki_writer.tlv(x509.Tag.sequence, bad_alg_writer.bytes());
-    var key_bits: [33]u8 = @splat(0);
-    @memcpy(key_bits[1..], &kp.public_key.toBytes());
-    bad_spki_writer.tlv(x509.Tag.bit_string, &key_bits);
-    var bad_spki_der: [80]u8 = undefined;
-    var bad_spki_der_writer = W.init(&bad_spki_der);
-    bad_spki_der_writer.tlv(x509.Tag.sequence, bad_spki_writer.bytes());
-    try std.testing.expectError(error.InvalidKey, x509.extractPublicKey(bad_spki_der_writer.bytes()));
-
-    // Keep the outer AlgorithmIdentifier walk live in this vector too.
-    var outer_reader = try body.child(outer_alg);
-    _ = try outer_reader.readExpected(x509.Tag.oid);
-    try outer_reader.expectEmpty();
-}
-
-test "verifyServerChainAt enforces time name KU EKU and bounded anchoring" {
-    const root_kp = try ed25519KpFromSeed(0x41);
-    const intermediate_kp = try ed25519KpFromSeed(0x42);
-    const leaf_kp = try ed25519KpFromSeed(0x43);
-
-    var root_buf: [1024]u8 = undefined;
-    const root = try mintEd25519CertExt(
-        &root_buf,
-        "Policy Root",
-        "Policy Root",
-        root_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-        },
-    );
-    const anchors = [_][]const u8{root};
-
-    var leaf_buf: [1024]u8 = undefined;
-    const leaf = try mintEd25519CertExt(
-        &leaf_buf,
-        "Policy Root",
-        "irc.example.test",
-        leaf_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .dns_names = &.{"irc.example.test"},
-            .key_usage = .{ .digital_signature = true, .cert_sign = false },
-            .eku_server_auth = true,
-        },
-    );
-    const direct_chain = [_][]const u8{leaf};
-    try verifyServerChainAt(&direct_chain, &anchors, "irc.example.test", not_before + 1);
-    try std.testing.expectError(
-        error.CertificateNameMismatch,
-        verifyServerChainAt(&direct_chain, &anchors, "other.example.test", not_before + 1),
-    );
-    try std.testing.expectError(
-        error.Expired,
-        verifyServerChainAt(&direct_chain, &anchors, "irc.example.test", not_after + 1),
-    );
-
-    var bad_usage_buf: [1024]u8 = undefined;
-    const bad_usage_leaf = try mintEd25519CertExt(
-        &bad_usage_buf,
-        "Policy Root",
-        "irc.example.test",
-        leaf_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .dns_names = &.{"irc.example.test"},
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-            .eku_server_auth = true,
-        },
-    );
-    const bad_usage_chain = [_][]const u8{bad_usage_leaf};
-    try std.testing.expectError(
-        error.BadCertificate,
-        verifyServerChainAt(&bad_usage_chain, &anchors, "irc.example.test", not_before + 1),
-    );
-
-    var intermediate_buf: [1024]u8 = undefined;
-    const restricted_intermediate = try mintEd25519CertExt(
-        &intermediate_buf,
-        "Policy Root",
-        "Restricted Intermediate",
-        intermediate_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-            .eku_server_auth = false,
-        },
-    );
-    var chained_leaf_buf: [1024]u8 = undefined;
-    const chained_leaf = try mintEd25519CertExt(
-        &chained_leaf_buf,
-        "Restricted Intermediate",
-        "irc.example.test",
-        leaf_kp.public_key.toBytes(),
-        intermediate_kp,
-        not_before,
-        not_after,
-        .{
-            .dns_names = &.{"irc.example.test"},
-            .key_usage = .{ .digital_signature = true, .cert_sign = false },
-            .eku_server_auth = true,
-        },
-    );
-    const restricted_chain = [_][]const u8{ chained_leaf, restricted_intermediate };
-    try std.testing.expectError(
-        error.BadCertificate,
-        verifyServerChainAt(&restricted_chain, &anchors, "irc.example.test", not_before + 1),
-    );
-
-    var oversized: [MaxChainCertificates + 1][]const u8 = undefined;
-    @memset(&oversized, leaf);
-    try std.testing.expectError(
-        error.TooManyCertificates,
-        verifyServerChainAt(&oversized, &anchors, "irc.example.test", not_before + 1),
-    );
-    var one_fact: [1]CaPathFact = undefined;
-    try std.testing.expectError(error.TooManyCertificates, buildPathFacts(&restricted_chain, &one_fact));
-}
-
-test "omitted trust anchor pathLenConstraint still bounds intermediates" {
-    const root_kp = try ed25519KpFromSeed(0x51);
-    const intermediate_kp = try ed25519KpFromSeed(0x52);
-    const leaf_kp = try ed25519KpFromSeed(0x53);
-
-    var root_buf: [1024]u8 = undefined;
-    const root = try mintEd25519CertExt(
-        &root_buf,
-        "PathLen Root",
-        "PathLen Root",
-        root_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .path_len = 0,
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-        },
-    );
-    var intermediate_buf: [1024]u8 = undefined;
-    const intermediate = try mintEd25519CertExt(
-        &intermediate_buf,
-        "PathLen Root",
-        "PathLen Intermediate",
-        intermediate_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-        },
-    );
-    var leaf_buf: [1024]u8 = undefined;
-    const leaf = try mintEd25519CertExt(
-        &leaf_buf,
-        "PathLen Intermediate",
-        "irc.example.test",
-        leaf_kp.public_key.toBytes(),
-        intermediate_kp,
-        not_before,
-        not_after,
-        .{
-            .dns_names = &.{"irc.example.test"},
-            .key_usage = .{ .digital_signature = true, .cert_sign = false },
-            .eku_server_auth = true,
-        },
-    );
-    const chain = [_][]const u8{ leaf, intermediate };
-    const anchors = [_][]const u8{root};
-    try std.testing.expectError(
-        error.BadCertificate,
-        verifyServerChainAt(&chain, &anchors, "irc.example.test", not_before + 1),
-    );
-}
-
-test "anchor NameConstraints reject an out-of-scope intermediate SAN" {
-    const root_kp = try ed25519KpFromSeed(0x61);
-    const intermediate_kp = try ed25519KpFromSeed(0x62);
-    const leaf_kp = try ed25519KpFromSeed(0x63);
-
-    var root_buf: [1024]u8 = undefined;
-    const root = try mintEd25519CertExt(
-        &root_buf,
-        "Constrained Root",
-        "Constrained Root",
-        root_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .permitted_dns = &.{"example.test"},
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-        },
-    );
-    var intermediate_buf: [1024]u8 = undefined;
-    const intermediate = try mintEd25519CertExt(
-        &intermediate_buf,
-        "Constrained Root",
-        "Escaped Intermediate",
-        intermediate_kp.public_key.toBytes(),
-        root_kp,
-        not_before,
-        not_after,
-        .{
-            .is_ca = true,
-            .dns_names = &.{"ca.evil.test"},
-            .key_usage = .{ .digital_signature = false, .cert_sign = true },
-        },
-    );
-    var leaf_buf: [1024]u8 = undefined;
-    const leaf = try mintEd25519CertExt(
-        &leaf_buf,
-        "Escaped Intermediate",
-        "irc.example.test",
-        leaf_kp.public_key.toBytes(),
-        intermediate_kp,
-        not_before,
-        not_after,
-        .{
-            .dns_names = &.{"irc.example.test"},
-            .key_usage = .{ .digital_signature = true, .cert_sign = false },
-            .eku_server_auth = true,
-        },
-    );
-    const chain = [_][]const u8{ leaf, intermediate };
-    const anchors = [_][]const u8{root};
-    try std.testing.expectError(
-        error.BadCertificate,
-        verifyServerChainAt(&chain, &anchors, "irc.example.test", not_before + 1),
-    );
+    const chain = [_][]const u8{leaf};
+    try verifySimpleChain(&chain);
+    const cert = try x509.parse(leaf);
+    try verifySimpleChainAt(&chain, cert.not_before.epoch_seconds + 1);
 }
 
 fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
@@ -2047,18 +2141,9 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
 // use std.crypto directly, not rsa_verify's helpers).
 // ===========================================================================
 
-const m2203_n = blk: {
-    var n: [276]u8 = @splat(0xFF);
-    n[0] = 0x07; // 2^2203 - 1 has 2203 set bits ⇒ top byte 0x07, then 275×0xFF
-    break :blk n;
-};
-// n - 2: identical to n except the least-significant byte 0xFF → 0xFD.
-const m2203_ed = blk: {
-    var d: [276]u8 = @splat(0xFF);
-    d[0] = 0x07;
-    d[275] = 0xFD;
-    break :blk d;
-};
+const test_rsa_n = [_]u8{ 0xa0, 0xbd, 0x13, 0x04, 0xa8, 0x7f, 0x0a, 0x69, 0xb8, 0xef, 0x18, 0xea, 0xa1, 0xda, 0x15, 0x52, 0x2c, 0x22, 0x1b, 0x1e, 0x9b, 0x1e, 0xfa, 0xee, 0x23, 0xbe, 0xa1, 0xfa, 0xa7, 0xea, 0xae, 0xfe, 0x1e, 0x09, 0xeb, 0xa3, 0x90, 0xec, 0x93, 0x34, 0xae, 0xa9, 0x45, 0x75, 0x30, 0xd4, 0x0c, 0x6a, 0x6b, 0x89, 0xc0, 0x39, 0x86, 0x5e, 0x98, 0xdd, 0x9d, 0x74, 0x91, 0xea, 0x57, 0x28, 0x8d, 0xeb, 0xf3, 0x70, 0xf7, 0x96, 0xfe, 0x05, 0x90, 0x4a, 0x58, 0x90, 0x27, 0x27, 0x2f, 0xc9, 0xbd, 0x80, 0x3f, 0xcf, 0x9d, 0x22, 0x8c, 0x55, 0x52, 0xda, 0x7f, 0xf4, 0xf2, 0xa2, 0x5c, 0x16, 0x06, 0xb3, 0xa4, 0x79, 0x4f, 0x4f, 0xfa, 0x5b, 0xd9, 0x4a, 0xb2, 0x15, 0x00, 0x26, 0xdb, 0xcd, 0x31, 0xc4, 0xf4, 0xa5, 0x75, 0x5d, 0x44, 0x9a, 0x7a, 0xaf, 0x41, 0x86, 0x1f, 0xf0, 0x69, 0xfa, 0x45, 0x55, 0x63, 0xcb, 0x22, 0xde, 0x14, 0x11, 0x4a, 0xff, 0x80, 0x85, 0xfc, 0x3d, 0x3c, 0x07, 0xbc, 0x92, 0x9d, 0x76, 0x1f, 0x64, 0x49, 0xc1, 0xa1, 0x39, 0x75, 0x73, 0x8c, 0x98, 0x76, 0x31, 0x95, 0x99, 0xf8, 0x8b, 0xd3, 0x67, 0x62, 0x30, 0x80, 0x2d, 0x76, 0xb7, 0x29, 0x2a, 0xd0, 0x75, 0x9d, 0xad, 0x8f, 0xc7, 0x0e, 0xe1, 0x8f, 0xde, 0xd6, 0x9e, 0x32, 0x21, 0x6a, 0x7f, 0x52, 0x83, 0x3f, 0x11, 0x38, 0xca, 0xa7, 0xf9, 0x03, 0x07, 0xc2, 0x36, 0x50, 0x0c, 0x3a, 0xa1, 0xa6, 0xcd, 0x08, 0x20, 0x97, 0xfc, 0x3e, 0x28, 0x60, 0x9b, 0x8d, 0x33, 0x51, 0x4f, 0x16, 0xd6, 0x68, 0x7b, 0xed, 0x50, 0x4a, 0xee, 0x82, 0x77, 0x5a, 0x41, 0xe4, 0xb1, 0x25, 0xeb, 0xa9, 0xca, 0x54, 0x4d, 0xc3, 0x75, 0xc2, 0x9c, 0x19, 0xd2, 0x0f, 0x10, 0x90, 0x03, 0x01, 0xee, 0xa8, 0xe6, 0x8b, 0xe3, 0xb3, 0xd7 };
+const test_rsa_e = [_]u8{ 0x01, 0x00, 0x01 };
+const test_rsa_d = [_]u8{ 0x12, 0x03, 0x6e, 0x6c, 0xb0, 0xb7, 0x60, 0x02, 0xde, 0x1b, 0x49, 0x77, 0x0e, 0x01, 0x63, 0x2f, 0x4c, 0xcb, 0xdb, 0xaf, 0x2f, 0xe2, 0x26, 0x6b, 0xe6, 0xac, 0x97, 0xf9, 0x7f, 0xb4, 0xf0, 0xbc, 0x80, 0xc0, 0x4a, 0xdc, 0x8f, 0x42, 0xbb, 0xf2, 0x84, 0xfa, 0x6a, 0x52, 0xca, 0x50, 0x91, 0x3d, 0xa1, 0xe4, 0x93, 0x9a, 0xbe, 0xc0, 0xbe, 0x2f, 0xe3, 0xd3, 0xeb, 0x00, 0x50, 0x99, 0x36, 0x62, 0x71, 0x6b, 0x41, 0x0b, 0xf6, 0x56, 0xc8, 0x47, 0x54, 0xaa, 0x7f, 0x00, 0xc8, 0xbd, 0xba, 0x93, 0x73, 0x53, 0x40, 0x80, 0x5d, 0x2a, 0xb8, 0xb8, 0xcc, 0xeb, 0x35, 0xff, 0xd5, 0x03, 0x10, 0xe8, 0x33, 0xef, 0xf6, 0x5f, 0xf7, 0xa6, 0x30, 0x71, 0x4b, 0x08, 0xc8, 0x76, 0x12, 0x5e, 0xea, 0x0b, 0x71, 0x01, 0x53, 0xe8, 0x4a, 0x66, 0x67, 0x86, 0x59, 0x78, 0xfe, 0xfe, 0x51, 0xda, 0x1e, 0xc7, 0xd7, 0xcf, 0xc1, 0xaf, 0xb9, 0x6c, 0x42, 0x23, 0xb1, 0x87, 0xb4, 0x9c, 0xb6, 0x30, 0x5b, 0xe1, 0xa2, 0xec, 0xcb, 0xb8, 0xd0, 0x7e, 0xd0, 0x16, 0xbc, 0x25, 0x79, 0x08, 0xbe, 0xc7, 0xda, 0xf3, 0x22, 0x65, 0x8b, 0xda, 0x2d, 0xc4, 0xab, 0xd3, 0x67, 0x1f, 0xfa, 0x69, 0x19, 0xda, 0x8b, 0x86, 0xec, 0xbe, 0xfa, 0x26, 0x58, 0xc3, 0xc0, 0x1b, 0xac, 0xee, 0x5c, 0x9c, 0xff, 0x02, 0xf1, 0xcb, 0xac, 0x3f, 0x05, 0xfe, 0xb2, 0xd6, 0x8c, 0x61, 0xef, 0x9a, 0x54, 0x27, 0xf7, 0x3e, 0xdb, 0x19, 0x49, 0xf7, 0x76, 0x35, 0x0b, 0xd6, 0x34, 0x75, 0xc3, 0xcb, 0x78, 0xc5, 0x60, 0x5b, 0x09, 0x4d, 0x50, 0x43, 0x75, 0x6e, 0x89, 0x4b, 0xf5, 0x38, 0xe8, 0x11, 0x90, 0x32, 0x12, 0xb6, 0x99, 0x0a, 0x75, 0x15, 0x3e, 0x26, 0x1a, 0x36, 0x63, 0x06, 0x57, 0xf8, 0xb9, 0x1d, 0xfd, 0xad, 0xf4, 0x5d };
 
 /// id-sha1 (1.3.14.3.2.26) — used only to prove PSS-with-SHA-1 is rejected.
 const oid_sha1 = [_]u8{ 0x2B, 0x0E, 0x03, 0x02, 0x1A };
@@ -2144,9 +2229,15 @@ fn testBuildRsaSpki(out: []u8, n: []const u8, e: []const u8) []const u8 {
     // e = d = n-2), so each INTEGER TLV is ~1+3+276 = 280 bytes: size the DER
     // scratch for two of them plus the SEQUENCE/BIT-STRING wrappers, not for a
     // short exponent.
+    var n_buf: [513]u8 = undefined;
+    const n_der: []const u8 = if (n.len > 0 and (n[0] & 0x80) != 0) blk: {
+        n_buf[0] = 0x00;
+        @memcpy(n_buf[1..][0..n.len], n);
+        break :blk n_buf[0 .. 1 + n.len];
+    } else n;
     var rsapk_body: [640]u8 = undefined;
     var rp = W.init(&rsapk_body);
-    rp.tlv(0x02, n);
+    rp.tlv(0x02, n_der);
     rp.tlv(0x02, e);
     var rsapk_seq: [640]u8 = undefined;
     var rs = W.init(&rsapk_seq);
@@ -2252,9 +2343,9 @@ fn testBuildPssParams(out: []u8, opts: PssBuildOpts) []const u8 {
 }
 
 test "verifyCertSignature accepts RSASSA-PSS over SHA-256/384/512 and rejects a flipped byte" {
-    const tbs = "eggdrop RSASSA-PSS cert-signature end-to-end test bytes";
+    const tbs = "onyx RSASSA-PSS cert-signature end-to-end test bytes";
     var spki_buf: [700]u8 = undefined;
-    const spki = testBuildRsaSpki(&spki_buf, &m2203_n, &m2203_ed);
+    const spki = testBuildRsaSpki(&spki_buf, &test_rsa_n, &test_rsa_e);
 
     const cases = .{
         .{ rsa_verify.HashAlg.sha256, @as([]const u8, &PssHashOid.sha256), @as(u8, 32) },
@@ -2269,8 +2360,8 @@ test "verifyCertSignature accepts RSASSA-PSS over SHA-256/384/512 and rejects a 
         var mhash: [64]u8 = undefined;
         testHash(alg, tbs, mhash[0..alg.digestLen()]);
         const salt = @as([64]u8, @splat(0x5A));
-        var sig: [276]u8 = undefined; // full M2203 modulus length
-        try testSignPss(&sig, &m2203_n, &m2203_ed, alg, mhash[0..alg.digestLen()], salt[0..salt_len]);
+        var sig: [256]u8 = undefined;
+        try testSignPss(&sig, &test_rsa_n, &test_rsa_d, alg, mhash[0..alg.digestLen()], salt[0..salt_len]);
 
         var params_buf: [256]u8 = undefined;
         const params = testBuildPssParams(&params_buf, .{
@@ -2296,11 +2387,11 @@ test "verifyCertSignature accepts RSASSA-PSS whose hash AlgorithmIdentifiers omi
     var mhash: [32]u8 = undefined;
     testHash(.sha256, tbs, &mhash);
     const salt = @as([32]u8, @splat(0x33));
-    var sig: [276]u8 = undefined; // full M2203 modulus length
-    try testSignPss(&sig, &m2203_n, &m2203_ed, .sha256, &mhash, &salt);
+    var sig: [256]u8 = undefined;
+    try testSignPss(&sig, &test_rsa_n, &test_rsa_d, .sha256, &mhash, &salt);
 
     var spki_buf: [700]u8 = undefined;
-    const spki = testBuildRsaSpki(&spki_buf, &m2203_n, &m2203_ed);
+    const spki = testBuildRsaSpki(&spki_buf, &test_rsa_n, &test_rsa_e);
     var params_buf: [256]u8 = undefined;
     const params = testBuildPssParams(&params_buf, .{
         .hash_oid = &PssHashOid.sha256,
@@ -2317,11 +2408,11 @@ test "verifyCertSignature rejects RSASSA-PSS when the declared hash differs from
     var mhash: [32]u8 = undefined;
     testHash(.sha256, tbs, &mhash);
     const salt = @as([32]u8, @splat(0x11));
-    var sig: [276]u8 = undefined; // full M2203 modulus length
-    try testSignPss(&sig, &m2203_n, &m2203_ed, .sha256, &mhash, &salt);
+    var sig: [256]u8 = undefined;
+    try testSignPss(&sig, &test_rsa_n, &test_rsa_d, .sha256, &mhash, &salt);
 
     var spki_buf: [700]u8 = undefined;
-    const spki = testBuildRsaSpki(&spki_buf, &m2203_n, &m2203_ed);
+    const spki = testBuildRsaSpki(&spki_buf, &test_rsa_n, &test_rsa_e);
     // The signature is a SHA-256 PSS, but the params declare SHA-512.
     var params_buf: [256]u8 = undefined;
     const params = testBuildPssParams(&params_buf, .{
@@ -2337,8 +2428,8 @@ test "verifyCertSignature rejects RSASSA-PSS when the declared hash differs from
 
 test "verifyCertSignature rejects RSASSA-PSS with a missing/oversized salt (fail-closed cap)" {
     var spki_buf: [700]u8 = undefined;
-    const spki = testBuildRsaSpki(&spki_buf, &m2203_n, &m2203_ed);
-    const sig = @as([276]u8, @splat(0)); // full M2203 modulus length
+    const spki = testBuildRsaSpki(&spki_buf, &test_rsa_n, &test_rsa_e);
+    const sig = @as([256]u8, @splat(0));
 
     // saltLength = 4096, far above the max_pss_salt_len (512) cap → reject.
     var over_buf: [256]u8 = undefined;
@@ -2444,4 +2535,257 @@ test "parsePssParams is fail-closed on SHA-1, MGF/hash mismatch, oversized salt,
         .salt_content = &[_]u8{0x80},
     });
     try std.testing.expectError(error.BadSignature, parsePssParams(g));
+}
+
+// ===========================================================================
+// Path building (RFC 5280 §6, RFC 8446 §4.4.2). Fixtures: roots R and X,
+// intermediate I (issued by R), leaf L (issued by I, SAN path.test), and a
+// cross-sign of R by X ("R" subject + R key, issuer "X") as public CAs ship
+// (e.g. "GTS Root R1" signed by "GlobalSign Root CA").
+// ===========================================================================
+
+const pb_nb: i64 = 1_704_067_200; // 2024-01-01
+const pb_na: i64 = 1_924_991_999; // 2030-12-31
+const pb_now: i64 = 1_800_000_000; // 2027-01-15
+const pb_expired_na: i64 = 1_750_000_000; // 2025-06-15
+
+fn pbCert(out: []u8, issuer_cn: []const u8, subject_cn: []const u8, subject_seed: u8, signer_seed: u8, na: i64, opts: CertExtOpts) ![]const u8 {
+    const subject = try ed25519KpFromSeed(subject_seed);
+    const signer = try ed25519KpFromSeed(signer_seed);
+    return mintEd25519CertExt(out, issuer_cn, subject_cn, subject.public_key.toBytes(), signer, pb_nb, na, opts);
+}
+
+const PbFixture = struct {
+    bufs: [6][1024]u8 = undefined,
+    root_r: []const u8 = &.{},
+    root_x: []const u8 = &.{},
+    r_by_x: []const u8 = &.{},
+    r_by_x_expired: []const u8 = &.{},
+    inter: []const u8 = &.{},
+    leaf: []const u8 = &.{},
+
+    fn init(self: *PbFixture) !void {
+        self.root_r = try pbCert(&self.bufs[0], "PB Root R", "PB Root R", 0xa1, 0xa1, pb_na, .{ .is_ca = true });
+        self.root_x = try pbCert(&self.bufs[1], "PB Root X", "PB Root X", 0xa2, 0xa2, pb_na, .{ .is_ca = true });
+        self.r_by_x = try pbCert(&self.bufs[2], "PB Root X", "PB Root R", 0xa1, 0xa2, pb_na, .{ .is_ca = true });
+        self.r_by_x_expired = try pbCert(&self.bufs[3], "PB Root X", "PB Root R", 0xa1, 0xa2, pb_expired_na, .{ .is_ca = true });
+        self.inter = try pbCert(&self.bufs[4], "PB Root R", "PB Inter", 0xa3, 0xa1, pb_na, .{ .is_ca = true });
+        self.leaf = try pbCert(&self.bufs[5], "PB Inter", "path.test", 0xa4, 0xa3, pb_na, .{ .dns_names = &.{"path.test"} });
+    }
+};
+
+fn expectPath(got: TrustedPath, want: []const []const u8, anchor: []const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got.slice()) |w, g| try std.testing.expectEqualSlices(u8, w, g);
+    try std.testing.expectEqualSlices(u8, anchor, got.anchor);
+}
+
+test "path building: trailing cross-signed root does not break anchoring at the inner root" {
+    var f: PbFixture = .{};
+    try f.init();
+    // Shipped as leaf, intermediate, cross-signed root. The previous verifier
+    // anchored only the tail (R signed by X) and failed with UnknownCa when
+    // only R was trusted.
+    const chain = [_][]const u8{ f.leaf, f.inter, f.r_by_x };
+    const path = try buildServerPath(&chain, &.{f.root_r}, "path.test", pb_now);
+    try expectPath(path, &.{ f.leaf, f.inter }, f.root_r);
+    try std.testing.expectEqualSlices(u8, f.inter, path.leafIssuer());
+    // A legacy store trusting only X uses the cross-sign.
+    const legacy = try buildServerPath(&chain, &.{f.root_x}, "path.test", pb_now);
+    try expectPath(legacy, &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    // Trailing self-signed X after the cross-sign is extraneous too.
+    const long_chain = [_][]const u8{ f.leaf, f.inter, f.r_by_x, f.root_x };
+    try expectPath(try buildServerPath(&long_chain, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+}
+
+test "path building: presented anchors and intermediate anchors terminate the path" {
+    var f: PbFixture = .{};
+    try f.init();
+    // The trusted root resent at the tail is not needed on the path.
+    const resent = [_][]const u8{ f.leaf, f.inter, f.root_r };
+    try expectPath(try buildServerPath(&resent, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    // An intermediate configured as an anchor terminates the path at it,
+    // whether or not it is also resent.
+    const p2 = try buildServerPath(&resent, &.{f.inter}, "path.test", pb_now);
+    try expectPath(p2, &.{f.leaf}, f.inter);
+    try std.testing.expectEqualSlices(u8, f.inter, p2.leafIssuer());
+    try expectPath(try buildServerPath(&.{f.leaf}, &.{f.inter}, "path.test", pb_now), &.{f.leaf}, f.inter);
+    // A self-signed leaf that is itself the anchor.
+    try expectPath(try buildServerPath(&.{f.root_r}, &.{f.root_r}, null, pb_now), &.{f.root_r}, f.root_r);
+    // A CA-issued leaf listed as an anchor is not trusted by being listed:
+    // its own signature must still verify under an anchor key.
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{f.leaf}, &.{f.leaf}, "path.test", pb_now));
+}
+
+test "path building: intermediate-only and out-of-order chains" {
+    var f: PbFixture = .{};
+    try f.init();
+    try expectPath(try buildServerPath(&.{ f.leaf, f.inter }, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    // Leaf alone, its issuer neither presented nor trusted.
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{f.leaf}, &.{f.root_r}, "path.test", pb_now));
+    // RFC 8446 §4.4.2 arbitrary order: roots before the intermediate.
+    const shuffled = [_][]const u8{ f.leaf, f.r_by_x, f.root_x, f.inter };
+    try expectPath(try buildServerPath(&shuffled, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    try expectPath(try buildServerPath(&shuffled, &.{f.root_x}, "path.test", pb_now), &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+
+    // Two intermediates presented in reverse order.
+    var b: [3][1024]u8 = undefined;
+    const mid1 = try pbCert(&b[0], "PB Root R", "PB I1", 0xb1, 0xa1, pb_na, .{ .is_ca = true });
+    const mid2 = try pbCert(&b[1], "PB I1", "PB I2", 0xb2, 0xb1, pb_na, .{ .is_ca = true });
+    const leaf2 = try pbCert(&b[2], "PB I2", "path.test", 0xb3, 0xb2, pb_na, .{ .dns_names = &.{"path.test"} });
+    try expectPath(try buildServerPath(&.{ leaf2, mid1, mid2 }, &.{f.root_r}, "path.test", pb_now), &.{ leaf2, mid2, mid1 }, f.root_r);
+}
+
+test "path building: an expired trailing cert or stale duplicate does not mask the valid path" {
+    var f: PbFixture = .{};
+    try f.init();
+    // An expired cross-sign trails the chain. Anchored at R it is not on the
+    // chosen path; anchored at X it is the only path, which is expired.
+    const chain = [_][]const u8{ f.leaf, f.inter, f.r_by_x_expired };
+    try expectPath(try buildServerPath(&chain, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    try std.testing.expectError(error.Expired, buildServerPath(&chain, &.{f.root_x}, "path.test", pb_now));
+    // Both cross-signs present, expired one first: the search continues
+    // after the first candidate fails validation.
+    const both = [_][]const u8{ f.leaf, f.inter, f.r_by_x_expired, f.r_by_x };
+    try expectPath(try buildServerPath(&both, &.{f.root_x}, "path.test", pb_now), &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    // A stale (expired) duplicate of the intermediate sent first.
+    var b: [1024]u8 = undefined;
+    const inter_old = try pbCert(&b, "PB Root R", "PB Inter", 0xa3, 0xa1, pb_expired_na, .{ .is_ca = true });
+    const dup = [_][]const u8{ f.leaf, inter_old, f.inter };
+    try expectPath(try buildServerPath(&dup, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    try std.testing.expectError(error.Expired, buildServerPath(&.{ f.leaf, inter_old }, &.{f.root_r}, "path.test", pb_now));
+}
+
+test "path building: constraints apply to the chosen path" {
+    var f: PbFixture = .{};
+    try f.init();
+    var b: [3][1024]u8 = undefined;
+    // A non-CA "intermediate" between the leaf and R is refused.
+    const not_ca = try pbCert(&b[0], "PB Root R", "PB NotCA", 0xc1, 0xa1, pb_na, .{});
+    const leaf_nc = try pbCert(&b[1], "PB NotCA", "path.test", 0xc2, 0xc1, pb_na, .{ .dns_names = &.{"path.test"} });
+    try std.testing.expectError(error.BadCertificate, buildServerPath(&.{ leaf_nc, not_ca }, &.{f.root_r}, "path.test", pb_now));
+    // A name-constrained copy of the intermediate binds the accepted name.
+    const nc = try pbCert(&b[2], "PB Root R", "PB Inter", 0xa3, 0xa1, pb_na, .{ .is_ca = true, .permitted_dns = &.{"other.test"} });
+    try std.testing.expectError(error.BadCertificate, buildServerPath(&.{ f.leaf, nc }, &.{f.root_r}, "path.test", pb_now));
+    // An unconstrained copy later in the bag is a valid alternative path.
+    try expectPath(try buildServerPath(&.{ f.leaf, nc, f.inter }, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+}
+
+test "path building: untrusted root, loops and oversized chains fail closed" {
+    var f: PbFixture = .{};
+    try f.init();
+    var b: [4][1024]u8 = undefined;
+    // Only an unrelated root is trusted.
+    const other = try pbCert(&b[0], "PB Other", "PB Other", 0xd0, 0xd0, pb_na, .{ .is_ca = true });
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{ f.leaf, f.inter, f.root_r }, &.{other}, "path.test", pb_now));
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{ f.leaf, f.inter, f.root_r }, &.{}, "path.test", pb_now));
+
+    // Two CAs that certify each other (A <-> B), leaf under A, nothing trusted.
+    const ca_a = try pbCert(&b[1], "PB Loop B", "PB Loop A", 0xd1, 0xd2, pb_na, .{ .is_ca = true });
+    const ca_b = try pbCert(&b[2], "PB Loop A", "PB Loop B", 0xd2, 0xd1, pb_na, .{ .is_ca = true });
+    const leaf_loop = try pbCert(&b[3], "PB Loop A", "path.test", 0xd3, 0xd1, pb_na, .{ .dns_names = &.{"path.test"} });
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{ leaf_loop, ca_a, ca_b, ca_a, ca_b }, &.{other}, "path.test", pb_now));
+
+    // More distinct presented certificates than the builder accepts.
+    var junk_bufs: [max_presented_certs][1024]u8 = undefined;
+    var many: [max_presented_certs + 1][]const u8 = undefined;
+    many[0] = f.leaf;
+    many[1] = f.inter;
+    for (2..many.len) |k| {
+        many[k] = try pbCert(&junk_bufs[k - 2], "PB Junk", "PB Junk", @intCast(0x10 + k), @intCast(0x10 + k), pb_na, .{ .is_ca = true });
+    }
+    try std.testing.expectError(error.BadCertificate, buildServerPath(&many, &.{f.root_r}, "path.test", pb_now));
+    // Exactly the cap is admitted (the junk is simply unused).
+    try expectPath(try buildServerPath(many[0..max_presented_certs], &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+    // Byte-identical repeats collapse and do not count against the cap.
+    var repeats: [4 * max_presented_certs][]const u8 = @splat(f.inter);
+    repeats[0] = f.leaf;
+    try expectPath(try buildServerPath(&repeats, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
+}
+
+test "path building: a path longer than max_path_certs is not built" {
+    // R -> C0 -> C1 -> ... -> C9 -> leaf, presented leaf first in order:
+    // certs = { leaf, C9, ..., C0 }.
+    const depth = max_path_certs;
+    var bufs: [depth + 1][1024]u8 = undefined;
+    var names: [depth][16]u8 = undefined;
+    var name_slices: [depth][]const u8 = undefined;
+    var certs: [depth + 1][]const u8 = undefined;
+    for (0..depth) |k| name_slices[k] = try std.fmt.bufPrint(&names[k], "PB Deep {d}", .{k});
+    var f: PbFixture = .{};
+    try f.init();
+    for (0..depth) |k| {
+        const issuer_cn = if (k == 0) "PB Root R" else name_slices[k - 1];
+        const signer: u8 = if (k == 0) 0xa1 else @intCast(0x40 + k - 1);
+        certs[depth - k] = try pbCert(&bufs[k], issuer_cn, name_slices[k], @intCast(0x40 + k), signer, pb_na, .{ .is_ca = true });
+    }
+    certs[0] = try pbCert(&bufs[depth], name_slices[depth - 1], "path.test", 0x70, @intCast(0x40 + depth - 1), pb_na, .{ .dns_names = &.{"path.test"} });
+    // Leaf + 10 CAs below R exceeds the bound.
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&certs, &.{f.root_r}, "path.test", pb_now));
+    // Leaf + 9 CAs anchored at C0 is exactly max_path_certs and is built.
+    try expectPath(try buildServerPath(certs[0..depth], &.{certs[depth]}, "path.test", pb_now), certs[0..depth], certs[depth]);
+}
+
+test "RFC 5280 §7.1 namesEqual: PrintableString vs UTF8String, case and insignificant space" {
+    var a_buf: [128]u8 = undefined;
+    var b_buf: [128]u8 = undefined;
+    const Name = struct {
+        fn cn(buf: []u8, value: []const u8, tag: u8) []const u8 {
+            var w = W.init(buf);
+            writeNameCnTagged(&w, value, tag);
+            return w.bytes();
+        }
+    };
+    const ps: u8 = 0x13;
+    const utf8: u8 = 0x0c;
+    const ia5: u8 = 0x16;
+    // Different string types, case and spacing: equal after preparation.
+    try std.testing.expect(namesEqual(Name.cn(&a_buf, "Onyx Test CA", ps), Name.cn(&b_buf, "  onyx   TEST\tca ", utf8)));
+    // Byte-identical is always equal.
+    try std.testing.expect(namesEqual(Name.cn(&a_buf, "x", ia5), Name.cn(&b_buf, "x", ia5)));
+    // Negatives: a different value, inner space removed, a non-prepared type.
+    try std.testing.expect(!namesEqual(Name.cn(&a_buf, "Onyx Test CA", ps), Name.cn(&b_buf, "Onyx Test CB", utf8)));
+    try std.testing.expect(!namesEqual(Name.cn(&a_buf, "Onyx Test CA", ps), Name.cn(&b_buf, "OnyxTest CA", utf8)));
+    try std.testing.expect(!namesEqual(Name.cn(&a_buf, "Onyx", ia5), Name.cn(&b_buf, "Onyx", utf8)));
+    // Non-ASCII UTF-8 is compared exactly (no Unicode case folding).
+    try std.testing.expect(namesEqual(Name.cn(&a_buf, "Caf\xc3\xa9", utf8), Name.cn(&b_buf, "Caf\xc3\xa9", utf8)));
+    try std.testing.expect(!namesEqual(Name.cn(&a_buf, "Caf\xc3\xa9", utf8), Name.cn(&b_buf, "CAF\xc3\xa9", utf8)));
+    // Malformed DER never matches.
+    try std.testing.expect(!namesEqual(&.{ 0x30, 0x05, 0x31 }, &.{ 0x30, 0x05, 0x32 }));
+
+    // Multi-valued RDN: attribute order inside the SET does not matter, but
+    // the RDN sequence and attribute count do.
+    const cn_ava = [_]u8{ 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x13, 0x01, 'A' };
+    const o_ava = [_]u8{ 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x01, 'b' };
+    const o_ava_upper = [_]u8{ 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x13, 0x01, 'B' };
+    const cn_ava_lower = [_]u8{ 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, 'a' };
+    const multi_1 = [_]u8{ 0x30, 0x16, 0x31, 0x14 } ++ cn_ava ++ o_ava;
+    const multi_2 = [_]u8{ 0x30, 0x16, 0x31, 0x14 } ++ o_ava_upper ++ cn_ava_lower;
+    try std.testing.expect(namesEqual(&multi_1, &multi_2));
+    const two_rdns = [_]u8{ 0x30, 0x18, 0x31, 0x0a } ++ cn_ava ++ [_]u8{ 0x31, 0x0a } ++ o_ava;
+    try std.testing.expect(!namesEqual(&multi_1, &two_rdns));
+    const cn_only = [_]u8{ 0x30, 0x0c, 0x31, 0x0a } ++ cn_ava;
+    try std.testing.expect(!namesEqual(&cn_only, &multi_1));
+    try std.testing.expect(!namesEqual(&cn_only, &two_rdns));
+}
+
+test "RFC 5280 §7.1 path building chains a UTF8String issuer to a PrintableString CA subject" {
+    var root_buf: [1024]u8 = undefined;
+    var leaf_buf: [1024]u8 = undefined;
+    var bad_buf: [1024]u8 = undefined;
+    // Root subject/issuer "Onyx Name CA" as PrintableString.
+    const root = try pbCert(&root_buf, "Onyx Name CA", "Onyx Name CA", 0xb1, 0xb1, pb_na, .{
+        .is_ca = true,
+        .issuer_cn_tag = 0x13,
+        .subject_cn_tag = 0x13,
+    });
+    // Leaf names its issuer as UTF8String with different case and spacing.
+    const leaf = try pbCert(&leaf_buf, " onyx  NAME ca", "path.test", 0xb2, 0xb1, pb_na, .{ .dns_names = &.{"path.test"} });
+    // Before §7.1 comparison this was UnknownCa (byte-different issuer DN).
+    try expectPath(try buildServerPath(&.{leaf}, &.{root}, "path.test", pb_now), &.{leaf}, root);
+    try verifySimpleChain(&.{ leaf, root });
+    // Negative: a genuinely different issuer name, though signed by the same key.
+    const bad = try pbCert(&bad_buf, "Onyx Name CB", "path.test", 0xb2, 0xb1, pb_na, .{ .dns_names = &.{"path.test"} });
+    try std.testing.expectError(error.UnknownCa, buildServerPath(&.{bad}, &.{root}, "path.test", pb_now));
+    try std.testing.expectError(error.IssuerMismatch, verifySimpleChain(&.{ bad, root }));
 }

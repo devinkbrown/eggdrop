@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Zig-native TLS 1.3 key schedule replacing opssl's opaque schedule state.
+//! TLS 1.3 HKDF key schedule helpers (RFC 8446 section 7).
 //!
 //! This module is deliberately pure: callers provide transcript hashes and key
 //! inputs, and the helpers return typed secret material without touching record
 //! state, sockets, or daemon code. HKDF and HMAC come from `hash.zig` so the
-//! implementation stays on Eggdrop's typed crypto surface and is byte-checked
-//! against the published RFC 8448 schedule.
+//! implementation stays on Onyx Server's typed crypto surface.
 const std = @import("std");
 const hash = @import("hash.zig");
 const Secret = @import("secret.zig").Secret;
@@ -131,7 +130,7 @@ pub fn KeySchedule(comptime alg: hash.Alg) type {
 
             const zero_ikm = @as([hash_len]u8, @splat(0));
             const ikm = if (shared_secret.len == 0) zero_ikm[0..] else shared_secret;
-            return Hkdf.extractRaw(derived.expose(), ikm);
+            return Hkdf.extractRaw(&derived.declassify(), ikm);
         }
 
         /// Master Secret = HKDF-Extract(Derive-Secret(Handshake, "derived", ""),
@@ -140,7 +139,7 @@ pub fn KeySchedule(comptime alg: hash.Alg) type {
             var derived = try deriveSecret(handshake, "derived", &emptyTranscriptHash());
             defer derived.wipe();
             const zero_ikm = @as([hash_len]u8, @splat(0));
-            return Hkdf.extractRaw(derived.expose(), &zero_ikm);
+            return Hkdf.extractRaw(&derived.declassify(), &zero_ikm);
         }
 
         pub fn handshakeTrafficSecrets(
@@ -204,7 +203,8 @@ pub fn KeySchedule(comptime alg: hash.Alg) type {
             transcript_hash: []const u8,
         ) Error![hash_len]u8 {
             if (transcript_hash.len != hash_len) return error.BadTranscriptHash;
-            return Mac.create(finished_key.expose(), transcript_hash);
+            const key = finished_key.declassify();
+            return Mac.create(&key, transcript_hash);
         }
 
         /// Convenience chain for a 1-RTT TLS 1.3 schedule. The caller supplies

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Zig-native typed AEAD foundation replacing opssl cipher-context plumbing.
+//! Typed AEAD layer (planning/02, "AEAD Interface" + "Cipher Foundry").
 //!
 //! `Aead(alg)` wraps a std.crypto AEAD behind fixed-size `Key`/`Nonce`/`Tag`
 //! types so a caller cannot mix a ChaCha key with an AES nonce, pass a
@@ -10,16 +10,16 @@
 //! constant-time verify provided by std (no early-out, no caller branch on the
 //! secret comparison).
 //!
-//! Stateful nonces use a 96-bit nonce
+//! Nonces follow the MOORING scheme (planning/02, "Frame crypto"): a 96-bit nonce
 //! built from an 8-byte random base plus a big-endian u32 counter. The counter
 //! constructor refuses to wrap, turning nonce reuse into an explicit error
 //! before it can ever reach the cipher.
 //!
-//! The implementation imports only `std` plus sibling secret/entropy seams, so
-//! record and reactor wiring remain outside this bytes-in/bytes-out layer.
+//! Self-contained: imports only `std` (plus the sibling `Secret(T)` seam for
+//! ergonomic key interop), so it can be compiled and tested in isolation.
 const std = @import("std");
 const Secret = @import("secret.zig").Secret;
-const random = @import("random.zig");
+const platform = @import("../substrate/platform.zig");
 
 /// Errors surfaced by this layer.
 pub const Error = error{
@@ -34,7 +34,7 @@ pub const Error = error{
 
 /// Supported AEAD algorithms. Each maps to a vetted std.crypto construction.
 pub const AeadAlg = enum {
-    /// RFC 8439 ChaCha20-Poly1305 (mobile/ARM friendly).
+    /// RFC 8439 ChaCha20-Poly1305 (MOORING default; mobile/ARM friendly).
     chacha20_poly1305,
     /// AES-256-GCM (allowed when both peers advertise hardware support).
     aes256_gcm,
@@ -63,8 +63,8 @@ comptime {
     std.debug.assert(nonce_base_len + nonce_counter_len == @typeInfo(Nonce96).array.len);
 }
 
-/// Counter-based nonce source: an 8-byte random base concatenated with a
-/// big-endian u32 counter. The counter is monotonic
+/// Counter-based nonce source matching the MOORING frame scheme: an 8-byte random
+/// base concatenated with a big-endian u32 counter. The counter is monotonic
 /// and refuses to wrap, so each `next()` yields a distinct 96-bit nonce for the
 /// lifetime of the base. Rekey (new base) before the counter is exhausted.
 pub const CounterNonce = struct {
@@ -79,18 +79,54 @@ pub const CounterNonce = struct {
     }
 
     /// Construct with an OS-CSPRNG-filled base. Use at key-establishment time.
-    /// The 64-bit base is non-secret wire data, but it is still sourced from the
-    /// kernel CSPRNG so independently established keys do not share a base.
+    /// The 64-bit base is non-secret wire data (it travels in the MOORING frame),
+    /// but we still source it from the kernel CSPRNG so bases do not collide.
     pub fn random() error{RandomSourceFailed}!CounterNonce {
         var base: [nonce_base_len]u8 = undefined;
         try fillOsRandom(&base);
         return .{ .base = base, .counter = 0 };
     }
 
-    /// Resume from a known (base, counter) pair, e.g. after a hot-upgrade
-    /// snapshot import. The next `next()` will emit `counter` then advance.
-    pub fn resumeFrom(base: [nonce_base_len]u8, counter: u32) CounterNonce {
-        return .{ .base = base, .counter = counter };
+    /// Errors from `resumeFrom`. Kept separate from `Error` so existing
+    /// exhaustive switches over the AEAD error set are unaffected.
+    pub const ResumeError = error{
+        /// The snapshot says the final nonce under this base was already
+        /// emitted; resuming would re-emit it. Rekey instead.
+        NonceCounterExhausted,
+        /// The restored counter is below the caller's monotonic floor, so the
+        /// next `next()` would re-emit a nonce already used under this base.
+        NonceCounterRewound,
+    };
+
+    /// Portable nonce position for a hot-upgrade (Helix) snapshot. Export with
+    /// `snapshot()` and restore with `resumeFrom` so exhaustion survives the
+    /// round trip.
+    pub const Snapshot = struct {
+        base: [nonce_base_len]u8,
+        counter: u32,
+        exhausted: bool = false,
+    };
+
+    /// Capture the current position for a snapshot.
+    pub fn snapshot(self: *const CounterNonce) Snapshot {
+        return .{ .base = self.base, .counter = self.counter, .exhausted = self.exhausted };
+    }
+
+    /// Resume from a snapshot, e.g. after a hot-upgrade import. The next
+    /// `next()` will emit `snap.counter` then advance.
+    ///
+    /// Fails closed when resuming would reuse a nonce:
+    ///   * an exhausted snapshot is refused (the maxint nonce was already
+    ///     emitted, and a fresh `exhausted = false` would emit it again);
+    ///   * `floor` is the lowest counter value the caller can independently
+    ///     prove has NOT been emitted under `snap.base` (for example the
+    ///     highest sequence number observed on the wire, plus one, or a
+    ///     persisted high-water mark). A snapshot counter below it is refused.
+    ///     Pass 0 when no independent record exists.
+    pub fn resumeFrom(snap: Snapshot, floor: u32) ResumeError!CounterNonce {
+        if (snap.exhausted) return ResumeError.NonceCounterExhausted;
+        if (snap.counter < floor) return ResumeError.NonceCounterRewound;
+        return .{ .base = snap.base, .counter = snap.counter };
     }
 
     /// The nonce for the current counter value, without advancing.
@@ -119,10 +155,12 @@ pub const CounterNonce = struct {
     }
 };
 
-/// Fill `buf` from the kernel CSPRNG. The sibling entropy wrapper retries EINTR
-/// and fails closed if the OS source is unavailable.
+/// Fill `buf` from the kernel CSPRNG (getrandom(2)), retrying on EINTR. Returns
+/// `error.RandomSourceFailed` if the source is unavailable. Kept Linux-local to
+/// match the daemon's platform (see substrate/reactor.zig); the broader RNG
+/// strategy (per-worker DRBG, fork reseed) lives in the keyring layer.
 fn fillOsRandom(buf: []u8) error{RandomSourceFailed}!void {
-    random.fillOsEntropy(buf) catch return error.RandomSourceFailed;
+    platform.fillOsEntropy(buf) catch return error.RandomSourceFailed;
 }
 
 /// A typed AEAD over algorithm `alg`. Associated `Key`/`Nonce`/`Tag` types are
@@ -146,86 +184,36 @@ pub fn Aead(comptime alg: AeadAlg) type {
         pub const Nonce = [Impl.nonce_length]u8;
         /// Fixed-size authentication tag for `alg`.
         pub const Tag = [Impl.tag_length]u8;
-        /// `Secret`-wrapped key for TLS key-schedule interop.
+        /// `Secret`-wrapped key for keyring interop (planning/02 "CT-Zone").
         pub const SecretKey = Secret(Key);
 
         pub const key_length = Impl.key_length;
         pub const nonce_length = Impl.nonce_length;
         pub const tag_length = Impl.tag_length;
 
-        /// Ciphertext metadata returned by `seal`. The nonce is included so the
-        /// receiver can reproduce the detached AEAD operation.
-        pub const SealResult = struct {
-            nonce: Nonce,
-            tag: Tag,
-        };
-
         key: SecretKey,
-        seal_nonces: CounterNonce,
 
-        /// Construct from raw key bytes and a single owned nonce sequence.
-        /// Moving this value between scopes is safe; copying it would duplicate
-        /// secret and sequence state and is therefore forbidden by convention.
-        pub fn init(key: Key, seal_nonces: CounterNonce) Self {
-            return .{ .key = SecretKey.init(key), .seal_nonces = seal_nonces };
+        /// Construct from raw key bytes. Prefer `fromSecret` when the key
+        /// already lives behind the `Secret` seam.
+        pub fn init(key: Key) Self {
+            return .{ .key = SecretKey.init(key) };
         }
 
-        /// Construct for protocol layers, such as TLS 1.3, whose specification
-        /// derives each nonce externally. The owned counter is deliberately
-        /// disabled so accidentally calling `seal` fails closed; use
-        /// `sealExplicit` with the protocol-derived nonce instead.
-        pub fn initExplicit(key: Key) Self {
-            var disabled = CounterNonce.init(@splat(0));
-            disabled.exhausted = true;
-            return .{ .key = SecretKey.init(key), .seal_nonces = disabled };
-        }
-
-        /// Construct with a fresh CSPRNG nonce base at key-establishment time.
-        pub fn initRandom(key: Key) error{RandomSourceFailed}!Self {
-            return init(key, try CounterNonce.random());
-        }
-
-        /// Construct from a `Secret`-wrapped key and owned nonce sequence.
-        pub fn fromSecret(key: SecretKey, seal_nonces: CounterNonce) Self {
-            return .{ .key = key, .seal_nonces = seal_nonces };
-        }
-
-        /// Construct from a wrapped key for an externally derived nonce
-        /// protocol. See `initExplicit` for the fail-closed counter behavior.
-        pub fn fromSecretExplicit(key: SecretKey) Self {
-            var disabled = CounterNonce.init(@splat(0));
-            disabled.exhausted = true;
-            return .{ .key = key, .seal_nonces = disabled };
+        /// Construct from a `Secret`-wrapped key (keyring ergonomics).
+        pub fn fromSecret(key: SecretKey) Self {
+            return .{ .key = key };
         }
 
         /// Zeroize the wrapped key. Call via `defer aead.deinit()`.
         pub fn deinit(self: *Self) void {
             self.key.wipe();
-            self.seal_nonces.base = @splat(0);
-            self.seal_nonces.counter = 0;
-            self.seal_nonces.exhausted = true;
         }
 
         /// Encrypt `plaintext` into `out` (which must be exactly `plaintext.len`
-        /// bytes) under the next owned nonce and `aad`. The nonce advances before
-        /// encryption and refuses to wrap, so this instance cannot reuse a
-        /// (key, nonce) pair. Returns both the nonce and detached tag.
+        /// bytes) under `nonce` and `aad`, returning the authentication tag.
+        /// The caller is responsible for never reusing a (key, nonce) pair —
+        /// use `CounterNonce` to enforce this.
         pub fn seal(
-            self: *Self,
-            aad: []const u8,
-            plaintext: []const u8,
-            out: []u8,
-        ) Error!SealResult {
-            if (out.len != plaintext.len) return Error.BufferLengthMismatch;
-            const nonce = try self.seal_nonces.next();
-            const tag = try self.sealExplicit(nonce, aad, plaintext, out);
-            return .{ .nonce = nonce, .tag = tag };
-        }
-
-        /// Encrypt under an explicit protocol-derived nonce. The caller must
-        /// provide the uniqueness invariant; TLS record code does so with the
-        /// static traffic IV XOR a checked, strictly increasing sequence.
-        pub fn sealExplicit(
             self: *const Self,
             nonce: Nonce,
             aad: []const u8,
@@ -234,8 +222,7 @@ pub fn Aead(comptime alg: AeadAlg) type {
         ) Error!Tag {
             if (out.len != plaintext.len) return Error.BufferLengthMismatch;
             var tag: Tag = undefined;
-            var key = self.key.declassify();
-            defer std.crypto.secureZero(u8, key[0..]);
+            const key = self.key.declassify();
             Impl.encrypt(out, &tag, plaintext, aad, nonce, key);
             return tag;
         }
@@ -254,10 +241,8 @@ pub fn Aead(comptime alg: AeadAlg) type {
             out: []u8,
         ) Error!void {
             if (out.len != ciphertext.len) return Error.BufferLengthMismatch;
-            var key = self.key.declassify();
-            defer std.crypto.secureZero(u8, key[0..]);
+            const key = self.key.declassify();
             Impl.decrypt(out, ciphertext, tag, aad, nonce, key) catch {
-                std.crypto.secureZero(u8, out);
                 return Error.AuthFailed;
             };
         }
@@ -273,27 +258,20 @@ const testing = std.testing;
 const ChaCha = Aead(.chacha20_poly1305);
 const AesGcm = Aead(.aes256_gcm);
 
-fn nonceSequence(nonce: Nonce96) CounterNonce {
-    var base: [nonce_base_len]u8 = undefined;
-    @memcpy(&base, nonce[0..nonce_base_len]);
-    const counter = std.mem.readInt(u32, nonce[nonce_base_len..][0..nonce_counter_len], .big);
-    return CounterNonce.resumeFrom(base, counter);
-}
-
 fn roundTrip(comptime A: type) !void {
     const key: A.Key = @splat(0xA5);
     const nonce: A.Nonce = @splat(0x07);
-    const aad = "eggdrop-outer-header|gen=1|kind=data";
+    const aad = "undertow-outer-header|gen=1|kind=data";
     const plaintext = "the quick brown fox jumps over the lazy dog";
 
-    var aead = A.init(key, nonceSequence(nonce));
+    var aead = A.init(key);
     defer aead.deinit();
 
     var ct: [plaintext.len]u8 = undefined;
-    const sealed = try aead.seal(aad, plaintext, &ct);
+    const tag = try aead.seal(nonce, aad, plaintext, &ct);
 
     var pt: [plaintext.len]u8 = undefined;
-    try aead.open(sealed.nonce, aad, &ct, sealed.tag, &pt);
+    try aead.open(nonce, aad, &ct, tag, &pt);
     try testing.expectEqualSlices(u8, plaintext, &pt);
 }
 
@@ -310,14 +288,14 @@ fn aadMismatch(comptime A: type) !void {
     const nonce: A.Nonce = @splat(0x22);
     const plaintext = "secret payload";
 
-    var aead = A.init(key, nonceSequence(nonce));
+    var aead = A.init(key);
     defer aead.deinit();
 
     var ct: [plaintext.len]u8 = undefined;
-    const sealed = try aead.seal("aad-A", plaintext, &ct);
+    const tag = try aead.seal(nonce, "aad-A", plaintext, &ct);
 
     var pt: [plaintext.len]u8 = undefined;
-    try testing.expectError(Error.AuthFailed, aead.open(sealed.nonce, "aad-B", &ct, sealed.tag, &pt));
+    try testing.expectError(Error.AuthFailed, aead.open(nonce, "aad-B", &ct, tag, &pt));
 }
 
 test "AAD mismatch yields AuthFailed: ChaCha20-Poly1305" {
@@ -334,23 +312,23 @@ fn tamperedCiphertext(comptime A: type) !void {
     const aad = "header";
     const plaintext = "do not tamper with me";
 
-    var aead = A.init(key, nonceSequence(nonce));
+    var aead = A.init(key);
     defer aead.deinit();
 
     var ct: [plaintext.len]u8 = undefined;
-    const sealed = try aead.seal(aad, plaintext, &ct);
+    const tag = try aead.seal(nonce, aad, plaintext, &ct);
 
     // Flip a single bit in the ciphertext.
     ct[0] ^= 0x01;
 
     var pt: [plaintext.len]u8 = undefined;
-    try testing.expectError(Error.AuthFailed, aead.open(sealed.nonce, aad, &ct, sealed.tag, &pt));
+    try testing.expectError(Error.AuthFailed, aead.open(nonce, aad, &ct, tag, &pt));
 
     // A flipped tag bit must also fail (restore ciphertext first).
     ct[0] ^= 0x01;
-    var bad_tag = sealed.tag;
+    var bad_tag = tag;
     bad_tag[0] ^= 0x80;
-    try testing.expectError(Error.AuthFailed, aead.open(sealed.nonce, aad, &ct, bad_tag, &pt));
+    try testing.expectError(Error.AuthFailed, aead.open(nonce, aad, &ct, bad_tag, &pt));
 }
 
 test "tampered ciphertext yields AuthFailed: ChaCha20-Poly1305" {
@@ -361,28 +339,27 @@ test "tampered ciphertext yields AuthFailed: AES-256-GCM" {
     try tamperedCiphertext(AesGcm);
 }
 
-test "buffer length mismatch is rejected without consuming a nonce" {
-    var aead = ChaCha.init(@as([ChaCha.key_length]u8, @splat(0)), CounterNonce.init(@splat(0)));
+test "buffer length mismatch is rejected" {
+    var aead = ChaCha.init(@as([ChaCha.key_length]u8, @splat(0)));
     defer aead.deinit();
-    var short: [3]u8 = undefined;
-    try testing.expectError(Error.BufferLengthMismatch, aead.seal("", "four", &short));
-    try testing.expectEqual(@as(u32, 0), aead.seal_nonces.counter);
     const nonce: ChaCha.Nonce = @splat(0);
+    var short: [3]u8 = undefined;
+    try testing.expectError(Error.BufferLengthMismatch, aead.seal(nonce, "", "four", &short));
     const tag: ChaCha.Tag = undefined;
     try testing.expectError(Error.BufferLengthMismatch, aead.open(nonce, "", "four", tag, &short));
 }
 
 test "Aead interops with Secret-wrapped key" {
     const raw: ChaCha.Key = @splat(0x5C);
-    const nonce: ChaCha.Nonce = @splat(0x01);
-    var aead = ChaCha.fromSecret(ChaCha.SecretKey.init(raw), nonceSequence(nonce));
+    var aead = ChaCha.fromSecret(ChaCha.SecretKey.init(raw));
     defer aead.deinit();
 
+    const nonce: ChaCha.Nonce = @splat(0x01);
     const msg = "via keyring";
     var ct: [msg.len]u8 = undefined;
-    const sealed = try aead.seal("", msg, &ct);
+    const tag = try aead.seal(nonce, "", msg, &ct);
     var pt: [msg.len]u8 = undefined;
-    try aead.open(sealed.nonce, "", &ct, sealed.tag, &pt);
+    try aead.open(nonce, "", &ct, tag, &pt);
     try testing.expectEqualSlices(u8, msg, &pt);
 }
 
@@ -403,7 +380,7 @@ test "counter nonce composes base + big-endian u32 and advances" {
 }
 
 test "counter nonce refuses to wrap" {
-    var cn = CounterNonce.resumeFrom(@as([nonce_base_len]u8, @splat(0xFF)), std.math.maxInt(u32) - 1);
+    var cn = try CounterNonce.resumeFrom(.{ .base = @as([nonce_base_len]u8, @splat(0xFF)), .counter = std.math.maxInt(u32) - 1 }, 0);
 
     // counter = max-1 : usable
     const a = try cn.next();
@@ -427,23 +404,43 @@ test "random base nonce starts at counter zero and advances" {
 }
 
 test "resumeFrom restores a known counter position" {
-    var cn = CounterNonce.resumeFrom(@as([nonce_base_len]u8, @splat(0xAB)), 42);
+    var cn = try CounterNonce.resumeFrom(.{ .base = @as([nonce_base_len]u8, @splat(0xAB)), .counter = 42 }, 0);
     const n = try cn.next();
     try testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, n[nonce_base_len..][0..4], .big));
     try testing.expectEqual(@as(u32, 43), cn.counter);
 }
 
-test "Aead seal owns and advances its nonce sequence" {
-    var box = ChaCha.init(@splat(0x42), CounterNonce.init(@splat(0x24)));
-    defer box.deinit();
+test "resumeFrom round-trips a snapshot and continues without reuse" {
+    var cn = CounterNonce.init(@as([nonce_base_len]u8, @splat(0x5C)));
+    _ = try cn.next();
+    const last = try cn.next();
+    const snap = cn.snapshot();
+    // The highest emitted counter (1) plus one is a legitimate floor.
+    const floor = std.mem.readInt(u32, last[nonce_base_len..][0..4], .big) + 1;
+    var resumed = try CounterNonce.resumeFrom(snap, floor);
+    const n = try resumed.next();
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, n[nonce_base_len..][0..4], .big));
+}
 
-    var first: [1]u8 = undefined;
-    const a = try box.seal("", "a", &first);
-    var second: [1]u8 = undefined;
-    const b = try box.seal("", "b", &second);
+test "resumeFrom refuses an exhausted snapshot instead of re-emitting the maxint nonce" {
+    var cn = try CounterNonce.resumeFrom(.{ .base = @as([nonce_base_len]u8, @splat(0x01)), .counter = std.math.maxInt(u32) }, 0);
+    _ = try cn.next();
+    try testing.expectError(Error.NonceCounterExhausted, cn.next());
+    const snap = cn.snapshot();
+    try testing.expect(snap.exhausted);
+    try testing.expectError(CounterNonce.ResumeError.NonceCounterExhausted, CounterNonce.resumeFrom(snap, 0));
+}
 
-    try testing.expect(!std.mem.eql(u8, &a.nonce, &b.nonce));
-    try testing.expectEqual(@as(u32, 2), box.seal_nonces.counter);
+test "resumeFrom refuses a counter rewound below the caller's monotonic floor" {
+    const base: [nonce_base_len]u8 = @splat(0x77);
+    try testing.expectError(
+        CounterNonce.ResumeError.NonceCounterRewound,
+        CounterNonce.resumeFrom(.{ .base = base, .counter = 9 }, 10),
+    );
+    // Equal to the floor is the first unused counter: accepted.
+    var cn = try CounterNonce.resumeFrom(.{ .base = base, .counter = 10 }, 10);
+    const n = try cn.next();
+    try testing.expectEqual(@as(u32, 10), std.mem.readInt(u32, n[nonce_base_len..][0..4], .big));
 }
 
 // --- Published KAT: RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD ---------------
@@ -477,19 +474,18 @@ test "RFC 8439 ChaCha20-Poly1305 AEAD test vector" {
     );
     const expected_tag = hexToBytes("1ae10b594f09e26a7e902ecbd0600691");
 
-    var aead = ChaCha.init(key, nonceSequence(nonce));
+    var aead = ChaCha.init(key);
     defer aead.deinit();
 
     var ct: [plaintext.len]u8 = undefined;
-    const sealed = try aead.seal(&aad, plaintext, &ct);
+    const tag = try aead.seal(nonce, &aad, plaintext, &ct);
 
     try testing.expectEqualSlices(u8, &expected_ct, &ct);
-    try testing.expectEqualSlices(u8, &expected_tag, &sealed.tag);
-    try testing.expectEqualSlices(u8, &nonce, &sealed.nonce);
+    try testing.expectEqualSlices(u8, &expected_tag, &tag);
 
     // And it must decrypt back to the plaintext.
     var pt: [plaintext.len]u8 = undefined;
-    try aead.open(sealed.nonce, &aad, &ct, sealed.tag, &pt);
+    try aead.open(nonce, &aad, &ct, tag, &pt);
     try testing.expectEqualSlices(u8, plaintext, &pt);
 }
 
