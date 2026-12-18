@@ -592,9 +592,61 @@ pub fn buildUptimePacketAlloc(
     });
 }
 
+const UptimeBeaconJob = struct {
+    pool: *net.worker_pool.WorkerPool,
+    host: []u8,
+    pkt: []u8,
+    prefer_ipv6: bool,
+
+    fn run(raw: *anyopaque) void {
+        const j: *UptimeBeaconJob = @ptrCast(@alignCast(raw));
+        const alloc = j.pool.threadSafeAllocator();
+        defer {
+            alloc.free(j.host);
+            alloc.free(j.pkt);
+            alloc.destroy(j);
+        }
+        const ip = net.dns.resolveHostSync(alloc, j.host, j.prefer_ipv6) catch return;
+        const sock = net.socket.createUdpNonBlocking(core.cidr.IpAddr.parse("0.0.0.0").?, 0) catch return;
+        defer net.socket.closeFd(sock.fd);
+        _ = net.socket.sendToNonBlocking(sock.fd, ip, 9969, j.pkt) catch {};
+    }
+};
+
 fn onUptimeHourly(ctx: ?*anyopaque) void {
     const mgr: *reg.ModuleManager = @ptrCast(@alignCast(ctx.?));
     const host = mgr.bot.getVar("uptime-host") orelse "uptime.eggheads.org";
+    if (mgr.worker_pool) |wp| {
+        const ts_alloc = wp.threadSafeAllocator();
+        const job = ts_alloc.create(UptimeBeaconJob) catch return;
+        const hdup = ts_alloc.dupe(u8, host) catch {
+            ts_alloc.destroy(job);
+            return;
+        };
+        const pkt = buildUptimePacketAlloc(
+            ts_alloc,
+            mgr.bot.botnick,
+            mgr.bot.server_addr,
+            mgr.bot.start_time_s,
+            mgr.bot.nowSeconds(),
+        ) catch {
+            ts_alloc.free(hdup);
+            ts_alloc.destroy(job);
+            return;
+        };
+        job.* = .{
+            .pool = wp,
+            .host = hdup,
+            .pkt = pkt,
+            .prefer_ipv6 = mgr.bot.config.network.prefer_ipv6,
+        };
+        wp.submit(UptimeBeaconJob.run, job) catch {
+            ts_alloc.free(pkt);
+            ts_alloc.free(hdup);
+            ts_alloc.destroy(job);
+        };
+        return;
+    }
     const ip = net.dns.resolveHostSync(mgr.allocator, host, mgr.bot.config.network.prefer_ipv6) catch return;
     const sock = net.socket.createUdpNonBlocking(core.cidr.IpAddr.parse("0.0.0.0").?, 0) catch return;
     defer net.socket.closeFd(sock.fd);
@@ -1018,10 +1070,9 @@ pub const DccTransfer = struct {
     }
 };
 
-fn onTransferSecondly(ctx: ?*anyopaque) void {
-    const mgr: *reg.ModuleManager = @ptrCast(@alignCast(ctx.?));
+pub fn stepTransfers(mgr: *reg.ModuleManager) void {
     const dm = mgr.dcc_mgr orelse return;
-    var chunk: [4096]u8 = undefined;
+    var chunk: [16384]u8 = undefined;
     var i: usize = 0;
     while (i < dm.entries.items.len) {
         const e = dm.entries.items[i];
@@ -1029,18 +1080,19 @@ fn onTransferSecondly(ctx: ?*anyopaque) void {
             i += 1;
             continue;
         }
-        if (e.dtype == .send and e.fd >= 0 and e.xfer_fd >= 0) {
+        if (e.dtype == .send and !e.xfer_listening and e.fd >= 0 and e.xfer_fd >= 0) {
             // Drain incoming 4-byte BE ACKs
             var ack_buf: [4]u8 = undefined;
             while (net.socket.readNonBlocking(e.fd, &ack_buf) catch null) |an| {
                 if (an == 4) e.xfer_ack = DccTransfer.decodeAck(ack_buf) else break;
             }
-            if (e.xfer_offset < e.xfer_size) {
+            var rounds: usize = 0;
+            while (e.xfer_offset < e.xfer_size and rounds < 4) : (rounds += 1) {
                 const n = std.posix.read(e.xfer_fd, &chunk) catch 0;
-                if (n > 0) {
-                    dm.sendRawIdx(e.idx, chunk[0..n]) catch {};
-                    e.xfer_offset += n;
-                }
+                if (n == 0) break;
+                dm.sendRawIdx(e.idx, chunk[0..n]) catch break;
+                mgr.bot.traffic.recordOut(.transfer, n);
+                e.xfer_offset += n;
             }
             if (e.xfer_offset >= e.xfer_size and e.write_q.isEmpty()) {
                 const empty_fr = core.flags.FlagRecord{};
@@ -1049,10 +1101,11 @@ fn onTransferSecondly(ctx: ?*anyopaque) void {
                 dm.closeEntry(e.idx, null);
                 continue;
             }
-        } else if (e.dtype == .get and e.fd >= 0 and e.xfer_fd >= 0) {
+        } else if (e.dtype == .get and !e.xfer_resume_pending and e.fd >= 0 and e.xfer_fd >= 0) {
             while (net.socket.readNonBlocking(e.fd, &chunk) catch null) |gn| {
                 if (gn == 0) break;
                 _ = std.posix.system.write(e.xfer_fd, chunk[0..gn].ptr, gn);
+                mgr.bot.traffic.recordIn(.transfer, gn);
                 e.xfer_offset += gn;
                 const ack = DccTransfer.encodeAck(@truncate(e.xfer_offset));
                 dm.sendRawIdx(e.idx, &ack) catch {};
@@ -1068,6 +1121,11 @@ fn onTransferSecondly(ctx: ?*anyopaque) void {
         }
         i += 1;
     }
+}
+
+fn onTransferSecondly(ctx: ?*anyopaque) void {
+    const mgr: *reg.ModuleManager = @ptrCast(@alignCast(ctx.?));
+    stepTransfers(mgr);
 }
 
 fn dccStat(ctx: ?*anyopaque, args: []const []const u8) script.binds.BindResult {
@@ -1125,15 +1183,18 @@ fn tclDccSend(ctx: ?*anyopaque, alloc: std.mem.Allocator, args: []const script.e
     const dm = mgr.dcc_mgr orelse return .{ .integer = 3 };
     const le = try dm.addListener(core.cidr.IpAddr.parse("0.0.0.0").?, 0, false, .users, null);
     le.dtype = .send;
+    le.xfer_listening = true;
     le.xfer_fd = fd;
     le.xfer_size = size;
+    le.xfer_offset = 0;
     le.xfer_started_ms = platform.realtimeMillis();
     le.xfer_is_send = true;
     try le.setNick(nick);
     try le.setXferFile(std.fs.path.basename(fname));
 
-    const line = try std.fmt.allocPrint(alloc, "PRIVMSG {s} :\x01DCC SEND {s} 2130706433 {d} {d}\x01", .{
-        nick, std.fs.path.basename(fname), le.port, size,
+    const ip_u32 = dm.advertisedIpv4U32();
+    const line = try std.fmt.allocPrint(alloc, "PRIVMSG {s} :\x01DCC SEND {s} {d} {d} {d}\x01", .{
+        nick, std.fs.path.basename(fname), ip_u32, le.port, size,
     });
     defer alloc.free(line);
     try mgr.bot.enqueueLine(.help, line);
@@ -1142,6 +1203,7 @@ fn tclDccSend(ctx: ?*anyopaque, alloc: std.mem.Allocator, args: []const script.e
 
 fn transferClose(mgr: *reg.ModuleManager, _: *reg.ModuleInfo) void {
     mgr.hooks.delHook(.secondly, onTransferSecondly);
+    mgr.hooks.delHook(.post_select, onTransferSecondly);
     _ = mgr.bot.binds.unbind("dcc", "dccstat", "transfer:stat");
     _ = mgr.bot.binds.unbind("dcc", "cancel", "transfer:cancel");
     if (mgr.bot.hooks.rem_script_cmd_fn) |rf| rf(mgr.bot.hooks.script_ctx orelse mgr.bot.hooks.ctx, "dccsend");
@@ -1151,6 +1213,7 @@ fn startTransfer(mgr: *reg.ModuleManager) !reg.ModuleInitResult {
     _ = try mgr.bot.binds.bindNative("dcc", "-", "dccstat", "transfer:stat", dccStat, mgr);
     _ = try mgr.bot.binds.bindNative("dcc", "-", "cancel", "transfer:cancel", dccCancel, mgr);
     try mgr.hooks.addHook(.secondly, onTransferSecondly, mgr);
+    try mgr.hooks.addHook(.post_select, onTransferSecondly, mgr);
     if (mgr.bot.hooks.add_script_cmd_fn) |af| {
         try af(mgr.bot.hooks.script_ctx orelse mgr.bot.hooks.ctx, "dccsend", tclDccSend, mgr);
     }

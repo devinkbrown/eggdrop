@@ -2,10 +2,10 @@
 
 ## Core IRC & Networking
 
-- **Reactor & Sockets**: Pure-Zig non-blocking socket layer with `epoll`, `kqueue`, and cross-platform fallbacks plus tokenized IRC output queues (`mode`, `server`, `help`, `now`).
+- **Reactor, Worker Pool & Sockets**: Pure-Zig non-blocking socket layer (`io_uring`, `epoll`, `kqueue`, `poll`) paired with a multithreaded `WorkerPool` for background async DNS resolution and atomic state writes with immediate eventfd/self-pipe reactor wakeup, plus tokenized IRC output queues (`mode`, `server`, `help`, `now`).
 - **IRCv3 & IRCX**: Full capability negotiation (`account-notify`, `account-tag`, `away-notify`, `cap-notify`, `chghost`, `echo-message`, `extended-join`, `invite-notify`, `message-tags`, `monitor`, `sasl`, `server-time`, `setname`, `userhost-in-names`, `WHOX`, `+typing`) plus IRCX (`CREATE`, `PROP`, `ACCESS`, `+q` owner).
 - **SASL Authentication**: `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `ECDSA-NIST256P`, `ECDH-X25519`.
-- **ArmorTLS 1.3 & 1.2 (Pure Zig)**: Zero-OpenSSL TLS stack with hybrid post-quantum key exchange (`X25519MLKEM768`, `X-Wing`), Encrypted ClientHello (ECH) & HPKE, OCSP stapling, SCT & CRL verification, X.509 self-signed certificate generation, and DNS-over-TLS (`RFC 7858`).
+- **ArmorTLS 1.3 & 1.2 (Pure Zig)**: Zero-OpenSSL TLS stack with hybrid post-quantum key exchange (`X25519MLKEM768`, `X-Wing`), Encrypted ClientHello (ECH) & HPKE, OCSP stapling, SCT & CRL verification, X.509 self-signed certificate generation, pre-handshake `ssl-ciphers` negotiation filtering, granular Eggdrop `ssl-verify-*` bitmask policies, and DNS-over-TLS (`RFC 7858`).
 
 ## Scripting & Automation
 

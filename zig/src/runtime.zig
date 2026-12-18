@@ -46,6 +46,7 @@ pub const ZigdropRuntime = struct {
     traffic: net.socket.TrafficStats,
     tls_ctx: net.tls_stream.TlsContext,
     reactor: net.reactor.Reactor,
+    worker_pool: *net.worker_pool.WorkerPool,
 
     bot: script.egg_api.BotState,
     tcl_engine: *script.tcl_egg.TclEngine,
@@ -81,6 +82,7 @@ pub const ZigdropRuntime = struct {
             .traffic = .{},
             .tls_ctx = net.tls_stream.TlsContext.init(allocator),
             .reactor = try net.reactor.Reactor.init(allocator, @intCast(@min(@max(cfg_in.behaviour.max_socks, 32), 4096))),
+            .worker_pool = undefined,
             .bot = undefined,
             .tcl_engine = undefined,
             .irc_client = undefined,
@@ -101,6 +103,7 @@ pub const ZigdropRuntime = struct {
             &self.binds,
             &self.traffic,
         );
+        self.worker_pool = try net.worker_pool.WorkerPool.init(allocator, self.cfg.behaviour.worker_threads, &self.reactor);
 
         self.tcl_engine = try script.tcl_egg.TclEngine.init(allocator, &self.bot);
         if (script.tcl_compat.parseCompatMode(self.cfg.tcl.compat_mode)) |cm| {
@@ -121,7 +124,8 @@ pub const ZigdropRuntime = struct {
             self.tls_ctx.loadCaPath(self.cfg.ssl.capath) catch {};
         }
         self.tls_ctx.protocols = self.cfg.ssl.protocols;
-        self.tls_ctx.verify_mode = if (self.cfg.ssl.verify_server != 0) .verify_peer else .none;
+        self.tls_ctx.verify_flags = @truncate(self.cfg.ssl.verify_server);
+        self.tls_ctx.verify_mode = if ((self.cfg.ssl.verify_server & 1) != 0) .verify_peer else .none;
         self.tls_ctx.max_depth = self.cfg.ssl.verify_depth;
         if (self.cfg.ssl.ciphers.len > 0) {
             self.tls_ctx.setCiphers(self.cfg.ssl.ciphers) catch {};
@@ -138,12 +142,17 @@ pub const ZigdropRuntime = struct {
             .sasl = parseSaslFromConfig(&self.cfg),
             .msg_rate_override_s = self.cfg.irc.msg_rate,
         });
+        self.irc_client.worker_pool = self.worker_pool;
         self.dcc_mgr = dcc.dcc.DccManager.init(allocator, &self.bot, &self.tls_ctx);
+        self.dcc_mgr.worker_pool = self.worker_pool;
         self.botnet_eng = botnet.protocol.BotnetEngine.init(allocator, &self.bot, &self.tls_ctx);
+        self.botnet_eng.worker_pool = self.worker_pool;
         self.webui_srv = webui.webui.WebUiServer.init(allocator, &self.bot, &self.tls_ctx);
         self.webui_srv.irc_client = &self.irc_client;
         self.webui_srv.botnet_engine = &self.botnet_eng;
+        self.webui_srv.worker_pool = self.worker_pool;
         self.mod_mgr = mod.registry.ModuleManager.init(allocator, &self.bot, &self.dcc_mgr);
+        self.mod_mgr.worker_pool = self.worker_pool;
 
         // Configure logging files, bind hooks, DCC console & WebUI live log forwarding.
         self.applyLoggerConfig();
@@ -214,6 +223,11 @@ pub const ZigdropRuntime = struct {
     }
 
     pub fn deinit(self: *ZigdropRuntime) void {
+        self.irc_client.dns_req_id +%= 1;
+        self.botnet_eng.shutting_down = true;
+        self.dcc_mgr.shutting_down = true;
+        self.worker_pool.deinit();
+
         self.saveState() catch {};
 
         self.webui_srv.deinit();
@@ -560,11 +574,16 @@ pub const ZigdropRuntime = struct {
         self.allocator.free(out);
     }
 
-    /// Perform one non-blocking reactor + timers + subsystems cycle.
+    /// Perform one non-blocking reactor + worker completion + timers + subsystems cycle.
     pub fn tick(self: *ZigdropRuntime, now_ms: i64) !void {
+        return self.tickWithTimeout(now_ms, 1);
+    }
+
+    pub fn tickWithTimeout(self: *ZigdropRuntime, now_ms: i64, poll_timeout_ms: i32) !void {
         self.mod_mgr.hooks.callHook(.pre_select);
         var evs_buf: [64]net.reactor.Event = undefined;
-        const evs = self.reactor.poll(&evs_buf, 1) catch &[_]net.reactor.Event{};
+        const evs = self.reactor.poll(&evs_buf, poll_timeout_ms) catch &[_]net.reactor.Event{};
+        _ = self.worker_pool.drainCompletions();
         self.mod_mgr.hooks.callHook(.post_select);
         if (evs.len == 0) self.mod_mgr.hooks.callHook(.idle);
         var irc_writable = false;

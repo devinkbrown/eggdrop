@@ -27,6 +27,15 @@ pub const STRIP_ANSI: u16 = 8; // a
 pub const STRIP_COLOR: u16 = 16; // c
 pub const STRIP_BELL: u16 = 32; // g
 
+pub const PendingRelayDns = struct {
+    mgr: *DccManager,
+    req_id: u64,
+    dcc_idx: i64,
+    handle: []u8,
+    address: []u8,
+    port: u16,
+};
+
 pub const DccType = enum {
     listen,
     telnet_id,
@@ -112,6 +121,9 @@ pub const DccEntry = struct {
     xfer_ack: u32 = 0,
     xfer_started_ms: i64 = 0,
     xfer_is_send: bool = false,
+    xfer_listening: bool = false,
+    xfer_resume_pending: bool = false,
+    xfer_resume_path: ?[]u8 = null,
 
     line_buf: net.socket.LineBuffer,
     write_q: net.socket.WriteQueue,
@@ -149,6 +161,7 @@ pub const DccEntry = struct {
         self.allocator.free(self.pending_handle);
         if (self.control_proc) |cp| self.allocator.free(cp);
         if (self.xfer_file) |xf| self.allocator.free(xf);
+        if (self.xfer_resume_path) |xp| self.allocator.free(xp);
         self.allocator.free(self.files_cwd);
         for (self.page_buf.items) |pl| self.allocator.free(pl);
         self.page_buf.deinit(self.allocator);
@@ -173,6 +186,11 @@ pub const DccEntry = struct {
     pub fn setXferFile(self: *DccEntry, val: ?[]const u8) !void {
         if (self.xfer_file) |old| self.allocator.free(old);
         self.xfer_file = if (val) |v| if (v.len > 0) try self.allocator.dupe(u8, v) else null else null;
+    }
+
+    pub fn setXferResumePath(self: *DccEntry, val: ?[]const u8) !void {
+        if (self.xfer_resume_path) |old| self.allocator.free(old);
+        self.xfer_resume_path = if (val) |v| if (v.len > 0) try self.allocator.dupe(u8, v) else null else null;
     }
 
     pub fn setNick(self: *DccEntry, new_nick: []const u8) !void {
@@ -240,6 +258,10 @@ pub const DccManager = struct {
     allocator: std.mem.Allocator,
     bot: *script.egg_api.BotState,
     tls_ctx: ?*net.tls_stream.TlsContext = null,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
+    shutting_down: bool = false,
+    dns_req_seq: u64 = 0,
+    pending_relays: std.ArrayList(*PendingRelayDns) = .empty,
     entries: std.ArrayList(*DccEntry) = .empty,
     next_idx: i64 = 1,
     flood_map: std.StringHashMapUnmanaged(TelnetFloodTracker) = .{},
@@ -268,6 +290,12 @@ pub const DccManager = struct {
             self.allocator.destroy(e);
         }
         self.entries.deinit(self.allocator);
+        for (self.pending_relays.items) |pr| {
+            self.allocator.free(pr.handle);
+            self.allocator.free(pr.address);
+            self.allocator.destroy(pr);
+        }
+        self.pending_relays.deinit(self.allocator);
 
         var fit = self.flood_map.iterator();
         while (fit.next()) |kv| {
@@ -606,7 +634,8 @@ pub const DccManager = struct {
             const host = try args[0].toStringAlloc(allocator);
             defer allocator.free(host);
             const port: u16 = @intCast(@min(@max(args[1].asInt() orelse 0, 1), 65535));
-            const ip = net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6) catch return .{ .integer = 0 };
+            const ip = (if (self.worker_pool) |wp| wp.lookupCachedOrLiteral(host) else null) orelse
+                (net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6) catch return .{ .integer = 0 });
             const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
             const conn = net.socket.connectNonBlocking(ip, port, local_ip) catch return .{ .integer = 0 };
             const ce = self.allocEntry(.script, self.bot.nowSeconds()) catch {
@@ -691,21 +720,21 @@ pub const DccManager = struct {
                 le.listen_mode = .users;
                 try le.setNick("(dcc-chat)");
                 try le.setHost(nick);
-                const adv_ip_s = if (self.bot.config.network.nat_ip.len > 0)
-                    self.bot.config.network.nat_ip
-                else if (self.bot.config.network.vhost4.len > 0)
-                    self.bot.config.network.vhost4
-                else
-                    "127.0.0.1";
-                const adv_ip = core.cidr.IpAddr.parse(adv_ip_s) orelse core.cidr.IpAddr.parse("127.0.0.1").?;
-                const ip_u32: u32 = switch (adv_ip) {
-                    .v4 => |b| (@as(u32, b[0]) << 24) | (@as(u32, b[1]) << 16) | (@as(u32, b[2]) << 8) | b[3],
-                    .v6 => 0x7f000001,
-                };
+                const ip_u32 = self.advertisedIpv4U32();
                 const reply = try std.fmt.allocPrint(allocator, "DCC CHAT chat {d} {d}", .{ ip_u32, le.port });
                 return .{ .string = reply };
             }
             return try EV.cloneStr(allocator, "");
+        } else if (std.mem.eql(u8, name, "ctcp_dcc")) {
+            if (args.len < 5) return try EV.cloneStr(allocator, "");
+            const nick = try args[0].toStringAlloc(allocator);
+            defer allocator.free(nick);
+            const full_uh = try args[1].toStringAlloc(allocator);
+            defer allocator.free(full_uh);
+            const cargs = try args[4].toStringAlloc(allocator);
+            defer allocator.free(cargs);
+            const reply = try self.handleCtcpDccTransfer(allocator, nick, full_uh, cargs);
+            return .{ .string = reply };
         } else if (std.mem.eql(u8, name, "listen")) {
             if (args.len < 2) return .{ .integer = 0 };
             const port: u16 = @intCast(@min(@max(args[0].asInt() orelse 0, 0), 65535));
@@ -963,6 +992,236 @@ pub const DccManager = struct {
         return gop.value_ptr.timestamps.items.len > thr.count;
     }
 
+    pub fn advertisedIpv4U32(self: *const DccManager) u32 {
+        const adv_ip_s = if (self.bot.config.network.nat_ip.len > 0)
+            self.bot.config.network.nat_ip
+        else if (self.bot.config.network.vhost4.len > 0)
+            self.bot.config.network.vhost4
+        else
+            "127.0.0.1";
+        const adv_ip = core.cidr.IpAddr.parse(adv_ip_s) orelse core.cidr.IpAddr.parse("127.0.0.1").?;
+        return switch (adv_ip) {
+            .v4 => |b| (@as(u32, b[0]) << 24) | (@as(u32, b[1]) << 16) | (@as(u32, b[2]) << 8) | b[3],
+            .v6 => 0x7f000001,
+        };
+    }
+
+    fn connectRelayEntry(self: *DccManager, e: *DccEntry, ip: core.cidr.IpAddr, handle: []const u8, addr: []const u8, port: u16) !void {
+        const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
+        const conn = try net.socket.connectNonBlocking(ip, port, local_ip);
+        if (e.relay_fd >= 0) net.socket.closeFd(e.relay_fd);
+        e.relay_fd = conn.fd;
+        e.relay_connecting = !conn.connected;
+        e.dtype = if (conn.connected) .relaying else .relay;
+        try self.sendFmtIdx(e.idx, "Connecting relay to {s} ({s}:{d})...", .{ handle, addr, port });
+    }
+
+    fn onRelayDnsResolved(raw: ?*anyopaque, req_id: u64, _: []const u8, addr_opt: ?core.cidr.IpAddr) void {
+        const pr: *PendingRelayDns = @ptrCast(@alignCast(raw.?));
+        const self = pr.mgr;
+        for (self.pending_relays.items, 0..) |item, idx| {
+            if (item == pr) {
+                _ = self.pending_relays.orderedRemove(idx);
+                break;
+            }
+        }
+        defer {
+            self.allocator.free(pr.handle);
+            self.allocator.free(pr.address);
+            self.allocator.destroy(pr);
+        }
+        if (self.shutting_down or pr.req_id != req_id) return;
+        const e = self.findByIdx(pr.dcc_idx) orelse return;
+        const ip = addr_opt orelse {
+            self.sendIdx(e.idx, "Could not resolve bot address.") catch {};
+            return;
+        };
+        self.connectRelayEntry(e, ip, pr.handle, pr.address, pr.port) catch {
+            self.sendIdx(e.idx, "Failed to initiate relay connection.") catch {};
+        };
+    }
+
+    pub fn initiateRelay(self: *DccManager, e: *DccEntry, handle: []const u8, address: []const u8, port: u16) !void {
+        if (self.worker_pool) |wp| {
+            if (wp.lookupCachedOrLiteral(address)) |ip| {
+                self.connectRelayEntry(e, ip, handle, address, port) catch return self.sendIdx(e.idx, "Failed to initiate relay connection.");
+                return;
+            }
+            self.dns_req_seq +%= 1;
+            const pr = try self.allocator.create(PendingRelayDns);
+            errdefer self.allocator.destroy(pr);
+            pr.* = .{
+                .mgr = self,
+                .req_id = self.dns_req_seq,
+                .dcc_idx = e.idx,
+                .handle = try self.allocator.dupe(u8, handle),
+                .address = try self.allocator.dupe(u8, address),
+                .port = port,
+            };
+            errdefer {
+                self.allocator.free(pr.handle);
+                self.allocator.free(pr.address);
+            }
+            try self.pending_relays.append(self.allocator, pr);
+            _ = wp.resolveHostAsync(address, self.bot.config.network.prefer_ipv6, pr.req_id, onRelayDnsResolved, pr) catch {
+                if (self.pending_relays.items.len > 0 and self.pending_relays.items[self.pending_relays.items.len - 1] == pr) {
+                    _ = self.pending_relays.pop();
+                }
+                self.allocator.free(pr.handle);
+                self.allocator.free(pr.address);
+                self.allocator.destroy(pr);
+                return self.sendIdx(e.idx, "Could not resolve bot address.");
+            };
+            return;
+        }
+        const ip = net.dns.resolveHostSync(self.allocator, address, self.bot.config.network.prefer_ipv6) catch return self.sendIdx(e.idx, "Could not resolve bot address.");
+        self.connectRelayEntry(e, ip, handle, address, port) catch return self.sendIdx(e.idx, "Failed to initiate relay connection.");
+    }
+
+    fn handleCtcpDccTransfer(self: *DccManager, allocator: std.mem.Allocator, nick: []const u8, full_uh: []const u8, cargs: []const u8) ![]u8 {
+        var it = std.mem.tokenizeScalar(u8, cargs, ' ');
+        const subcmd = it.next() orelse return try allocator.dupe(u8, "");
+        const raw_file = it.next() orelse return try allocator.dupe(u8, "");
+        const base = std.fs.path.basename(raw_file);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) {
+            return try allocator.dupe(u8, "");
+        }
+
+        if (std.ascii.eqlIgnoreCase(subcmd, "SEND")) {
+            const ip_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const port_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const size_tok = it.next() orelse "0";
+            const ip_u32 = std.fmt.parseUnsigned(u32, ip_tok, 10) catch return try allocator.dupe(u8, "");
+            const port = std.fmt.parseUnsigned(u16, port_tok, 10) catch return try allocator.dupe(u8, "");
+            const size = std.fmt.parseUnsigned(u64, size_tok, 10) catch 0;
+            if (self.bot.config.security.dcc_sanitycheck and (ip_u32 == 0 or ip_u32 == 0xffffffff or port < 1024)) {
+                return try allocator.dupe(u8, "");
+            }
+            const ip = core.cidr.IpAddr{ .v4 = .{
+                @intCast((ip_u32 >> 24) & 0xff),
+                @intCast((ip_u32 >> 16) & 0xff),
+                @intCast((ip_u32 >> 8) & 0xff),
+                @intCast(ip_u32 & 0xff),
+            } };
+            const inc_dir = core.misc.rmSpace(self.bot.getVar("incoming-path") orelse ".");
+            const dest_path = if (inc_dir.len > 0 and !std.mem.eql(u8, inc_dir, "."))
+                try std.fs.path.join(self.allocator, &.{ inc_dir, base })
+            else
+                try self.allocator.dupe(u8, base);
+            defer self.allocator.free(dest_path);
+
+            // If partial file exists and is smaller than offered size, negotiate DCC RESUME first.
+            if (size > 0) {
+                if (std.posix.openat(std.posix.AT.FDCWD, dest_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |existing_fd| {
+                    defer net.socket.closeFd(existing_fd);
+                    const end_off = std.posix.system.lseek(existing_fd, 0, std.posix.SEEK.END);
+                    const cur_size: u64 = if (end_off > 0) @intCast(end_off) else 0;
+                    if (cur_size > 0 and cur_size < size) {
+                        const ge = try self.allocEntry(.get, self.bot.nowSeconds());
+                        ge.peer_ip = ip;
+                        ge.port = port;
+                        ge.xfer_size = size;
+                        ge.xfer_offset = cur_size;
+                        ge.xfer_started_ms = platform.realtimeMillis();
+                        ge.xfer_resume_pending = true;
+                        try ge.setNick(nick);
+                        try ge.setHost(full_uh);
+                        try ge.setXferFile(base);
+                        try ge.setXferResumePath(dest_path);
+                        return try std.fmt.allocPrint(allocator, "DCC RESUME {s} {d} {d}", .{ base, port, cur_size });
+                    }
+                } else |_| {}
+            }
+
+            const file_fd = std.posix.openat(
+                std.posix.AT.FDCWD,
+                dest_path,
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+                0o644,
+            ) catch return try allocator.dupe(u8, "");
+            errdefer net.socket.closeFd(file_fd);
+
+            const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
+            const conn = net.socket.connectNonBlocking(ip, port, local_ip) catch return try allocator.dupe(u8, "");
+            const ge = self.allocEntry(.get, self.bot.nowSeconds()) catch {
+                net.socket.closeFd(conn.fd);
+                return try allocator.dupe(u8, "");
+            };
+            ge.fd = conn.fd;
+            ge.peer_ip = ip;
+            ge.port = port;
+            ge.xfer_fd = file_fd;
+            ge.xfer_size = size;
+            ge.xfer_offset = 0;
+            ge.xfer_started_ms = platform.realtimeMillis();
+            try ge.setNick(nick);
+            try ge.setHost(full_uh);
+            try ge.setXferFile(base);
+            return try allocator.dupe(u8, "");
+        } else if (std.ascii.eqlIgnoreCase(subcmd, "RESUME")) {
+            const port_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const pos_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const port = std.fmt.parseUnsigned(u16, port_tok, 10) catch return try allocator.dupe(u8, "");
+            const pos = std.fmt.parseUnsigned(u64, pos_tok, 10) catch return try allocator.dupe(u8, "");
+            for (self.entries.items) |e| {
+                if (e.dtype == .send and e.xfer_listening and e.port == port and e.xfer_fd >= 0) {
+                    if (pos < e.xfer_size) {
+                        _ = std.posix.system.lseek(e.xfer_fd, @intCast(pos), std.posix.SEEK.SET);
+                        e.xfer_offset = pos;
+                        return try std.fmt.allocPrint(allocator, "DCC ACCEPT {s} {d} {d}", .{ base, port, pos });
+                    }
+                    break;
+                }
+            }
+            return try allocator.dupe(u8, "");
+        } else if (std.ascii.eqlIgnoreCase(subcmd, "ACCEPT")) {
+            const port_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const pos_tok = it.next() orelse return try allocator.dupe(u8, "");
+            const port = std.fmt.parseUnsigned(u16, port_tok, 10) catch return try allocator.dupe(u8, "");
+            const pos = std.fmt.parseUnsigned(u64, pos_tok, 10) catch return try allocator.dupe(u8, "");
+            for (self.entries.items) |ge| {
+                if (ge.dtype == .get and ge.xfer_resume_pending and ge.port == port) {
+                    const dest_path = ge.xfer_resume_path orelse return try allocator.dupe(u8, "");
+                    const file_fd = std.posix.openat(
+                        std.posix.AT.FDCWD,
+                        dest_path,
+                        .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true },
+                        0o644,
+                    ) catch return try allocator.dupe(u8, "");
+                    errdefer net.socket.closeFd(file_fd);
+                    _ = std.posix.system.lseek(file_fd, @intCast(pos), std.posix.SEEK.SET);
+                    const peer_ip = ge.peer_ip orelse return try allocator.dupe(u8, "");
+                    const local_ip = net.socket.selectLocalBind(peer_ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
+                    const conn = net.socket.connectNonBlocking(peer_ip, ge.port, local_ip) catch return try allocator.dupe(u8, "");
+                    ge.fd = conn.fd;
+                    ge.xfer_fd = file_fd;
+                    ge.xfer_offset = pos;
+                    ge.xfer_resume_pending = false;
+                    return try allocator.dupe(u8, "");
+                }
+            }
+            return try allocator.dupe(u8, "");
+        }
+        return try allocator.dupe(u8, "");
+    }
+
+    fn acceptTransferListener(_: *DccManager, listener_entry: *DccEntry, reactor_opt: ?*net.reactor.Reactor) !void {
+        const l = &(listener_entry.listener orelse return);
+        const acc = (try l.accept()) orelse return;
+        listener_entry.listener.?.deinit();
+        listener_entry.listener = null;
+        listener_entry.xfer_listening = false;
+        listener_entry.fd = acc.fd;
+        listener_entry.peer_ip = acc.peer.ip;
+        listener_entry.port = acc.peer.port;
+        if (reactor_opt) |r| {
+            r.register(listener_entry.fd, @intCast(listener_entry.idx), .{
+                .readable = true,
+                .writable = true,
+            }) catch {};
+        }
+    }
+
     fn acceptFromListener(self: *DccManager, listener_entry: *DccEntry, reactor_opt: ?*net.reactor.Reactor, now_s: i64) !void {
         const l = &(listener_entry.listener orelse return);
         while (true) {
@@ -988,9 +1247,10 @@ pub const DccManager = struct {
 
             if (ce.use_tls) {
                 if (self.tls_ctx) |tctx| {
-                    const req_cert = (self.bot.config.ssl.verify_dcc != 0 or self.bot.config.ssl.cert_auth != 0);
+                    const req_cert = ((self.bot.config.ssl.verify_dcc & 1) != 0 or (self.bot.config.ssl.verify_clients & 1) != 0 or self.bot.config.ssl.cert_auth != 0);
                     ce.tls = try net.tls_stream.TlsStream.initServer(self.allocator, tctx, .{
                         .request_client_cert = req_cert,
+                        .verify_flags = @truncate(self.bot.config.ssl.verify_clients),
                     });
                 }
             }
@@ -1292,14 +1552,20 @@ pub const DccManager = struct {
     pub fn step(self: *DccManager, reactor_opt: ?*net.reactor.Reactor, now_ms: i64) !void {
         const now_s = @divTrunc(now_ms, 1000);
 
-        // 1. Accept any pending incoming connections on `.listen` sockets.
+        // 1. Accept any pending incoming connections on `.listen` sockets and listening `.send` sockets.
         var snap_listeners: std.ArrayList(*DccEntry) = .empty;
         defer snap_listeners.deinit(self.allocator);
         for (self.entries.items) |e| {
-            if (e.dtype == .listen) try snap_listeners.append(self.allocator, e);
+            if (e.dtype == .listen or (e.dtype == .send and e.xfer_listening and e.listener != null)) {
+                try snap_listeners.append(self.allocator, e);
+            }
         }
         for (snap_listeners.items) |le| {
-            self.acceptFromListener(le, reactor_opt, now_s) catch {};
+            if (le.dtype == .send and le.xfer_listening) {
+                self.acceptTransferListener(le, reactor_opt) catch {};
+            } else {
+                self.acceptFromListener(le, reactor_opt, now_s) catch {};
+            }
         }
 
         // 2. Drive I/O & timeouts on client entries.
@@ -1320,6 +1586,10 @@ pub const DccManager = struct {
         for (snap_clients.items) |e| {
             // Check entry still exists (not closed by prior command).
             if (self.findByIdx(e.idx) == null) continue;
+            if (e.dtype == .send or e.dtype == .get) {
+                _ = self.flushEntryWrite(e) catch {};
+                continue;
+            }
 
             if ((e.dtype == .telnet_id or e.dtype == .telnet_pw or e.dtype == .telnet_new) and
                 self.bot.config.security.password_timeout > 0 and

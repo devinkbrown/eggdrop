@@ -96,6 +96,7 @@ pub const WebUiServer = struct {
     use_tls: bool = false,
     irc_client: ?*irc.client.IrcClient = null,
     botnet_engine: ?*botnet.protocol.BotnetEngine = null,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
 
     listener: ?net.socket.ListenerSocket = null,
     clients: std.ArrayList(*WebClient) = .empty,
@@ -426,8 +427,9 @@ pub const WebUiServer = struct {
                 try appendJsonEscaped(&jb, self.allocator, self.bot.botnick);
                 try jb.appendSlice(self.allocator, "\",\"server\":\"");
                 try appendJsonEscaped(&jb, self.allocator, self.bot.server_addr);
-                try jb.print(self.allocator, "\",\"uptime\":{d},\"users\":{d},\"channels\":{d}}}", .{
-                    up, self.bot.users.count(), self.bot.channels.channels.items.len,
+                const w_cnt: usize = if (self.worker_pool) |wp| wp.workerCount() else 0;
+                try jb.print(self.allocator, "\",\"uptime\":{d},\"users\":{d},\"channels\":{d},\"workers\":{d}}}", .{
+                    up, self.bot.users.count(), self.bot.channels.channels.items.len, w_cnt,
                 });
                 return sendJson(c, self.allocator, 200, "OK", jb.items);
             } else if (std.mem.eql(u8, path, "/api/channels")) {
@@ -820,7 +822,8 @@ pub const WebUiServer = struct {
                     if (self.tls_ctx) |tctx| {
                         // C Eggdrop quirk (`src/dcc.c:1377`): reset SSL context before WebUI handshake.
                         tls_stream = try net.tls_stream.TlsStream.initServer(self.allocator, tctx, .{
-                            .request_client_cert = (self.bot.config.ssl.verify_clients != 0),
+                            .request_client_cert = ((self.bot.config.ssl.verify_clients & 1) != 0),
+                            .verify_flags = @truncate(self.bot.config.ssl.verify_clients),
                         });
                     }
                 }

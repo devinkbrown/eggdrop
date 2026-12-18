@@ -736,14 +736,7 @@ pub fn dispatchDotCommand(
         const bu = mgr.bot.users.getByHandle(target) orelse return mgr.sendIdx(e.idx, "No such bot.");
         const ba = bu.botaddr orelse return mgr.sendIdx(e.idx, "Bot has no address.");
         const port = if (ba.relay_port > 0) ba.relay_port else ba.telnet_port;
-        const ip = net.dns.resolveHostSync(mgr.allocator, ba.address, mgr.bot.config.network.prefer_ipv6) catch return mgr.sendIdx(e.idx, "Could not resolve bot address.");
-        const local_ip = net.socket.selectLocalBind(ip, mgr.bot.config.network.vhost4, mgr.bot.config.network.vhost6);
-        const conn = net.socket.connectNonBlocking(ip, port, local_ip) catch return mgr.sendIdx(e.idx, "Failed to initiate relay connection.");
-        if (e.relay_fd >= 0) net.socket.closeFd(e.relay_fd);
-        e.relay_fd = conn.fd;
-        e.relay_connecting = !conn.connected;
-        e.dtype = if (conn.connected) .relaying else .relay;
-        try mgr.sendFmtIdx(e.idx, "Connecting relay to {s} ({s}:{d})...", .{ bu.handle, ba.address, port });
+        try mgr.initiateRelay(e, bu.handle, ba.address, port);
     } else if (std.ascii.eqlIgnoreCase(cmd, "fixcodes")) {
         e.telnet_mode = !e.telnet_mode;
         try mgr.sendFmtIdx(e.idx, "Telnet fixcodes: {s}.", .{if (e.telnet_mode) "telnet" else "raw"});

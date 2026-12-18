@@ -319,9 +319,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer if (rt.cfg.bot.pidfile.len > 0) zigdrop.store.backend.deleteFileIfExists(allocator, rt.cfg.bot.pidfile);
 
     if (opts.foreground) {
-        printOut("Zigdrop 1.10.1 started ({s}, reactor={s}).\n", .{
+        printOut("Zigdrop 1.10.1 started ({s}, reactor={s}, workers={d}).\n", .{
             rt.bot.botnick,
             rt.reactor.backendName(),
+            rt.worker_pool.workerCount(),
         });
     }
 
@@ -380,8 +381,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
         }
 
-        rt.tick(now_ms) catch {};
-        zigdrop.net.socket.sleepMs(25);
+        rt.tickWithTimeout(now_ms, 25) catch {};
     }
 
     return 0;

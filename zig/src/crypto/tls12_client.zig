@@ -155,6 +155,17 @@ pub const Options = struct {
     /// (e.g. http_fetch). Emits TLS_FALLBACK_SCSV (RFC 7507) and activates the
     /// RFC 8446 §4.1.3 ServerHello.random downgrade sentinel check.
     fallback_from_tls13: bool = false,
+    allowed_cipher_mask: u8 = 0b111111,
+    verify_policy: VerifyPolicy = .{},
+};
+
+pub const VerifyPolicy = struct {
+    check_hostname: bool = true,
+    allow_self_signed: bool = false,
+    allow_expired: bool = false,
+    allow_not_yet_valid: bool = false,
+    allow_revoked: bool = false,
+    max_depth: u8 = 9,
 };
 
 pub const FeedResult = union(enum) {
@@ -333,6 +344,8 @@ pub const Client = struct {
     crl: ?[]u8 = null,
     require_crl: bool = false,
     fallback_from_tls13: bool = false,
+    allowed_cipher_mask: u8 = 0b111111,
+    verify_policy: VerifyPolicy = .{},
 
     pub fn init(allocator: Allocator, options: Options) Error!Client {
         if (options.receive_record_size_limit < tls_record.record_size_limit_min or options.receive_record_size_limit > tls_record.record_size_limit_max12) return error.BadHandshake;
@@ -357,6 +370,8 @@ pub const Client = struct {
             .crl = crl_copy,
             .require_crl = options.require_crl,
             .fallback_from_tls13 = options.fallback_from_tls13,
+            .allowed_cipher_mask = options.allowed_cipher_mask,
+            .verify_policy = options.verify_policy,
         };
     }
 
@@ -801,7 +816,12 @@ pub const Client = struct {
         } else if (self.force_aes256_only_for_test) {
             try appendU16(self.allocator, &suites, @backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_256_gcm_sha384));
         } else {
-            for (tls12.allowed_suites) |suite| try appendU16(self.allocator, &suites, @backingInt(suite));
+            for (tls12.allowed_suites, 0..) |suite, idx| {
+                if ((self.allowed_cipher_mask & (@as(u8, 1) << @intCast(idx))) != 0) {
+                    try appendU16(self.allocator, &suites, @backingInt(suite));
+                }
+            }
+            if (suites.items.len == 0) return error.UnsupportedCipherSuite;
         }
         if (self.fallback_from_tls13) {
             try appendU16(self.allocator, &suites, 0x5600);
@@ -1006,8 +1026,8 @@ pub const Client = struct {
         else if (self.force_aes256_only_for_test)
             suite == .tls_ecdhe_ecdsa_with_aes_256_gcm_sha384
         else blk: {
-            for (tls12.allowed_suites) |allowed| {
-                if (allowed == suite) break :blk true;
+            for (tls12.allowed_suites, 0..) |allowed, idx| {
+                if (allowed == suite and (self.allowed_cipher_mask & (@as(u8, 1) << @intCast(idx))) != 0) break :blk true;
             }
             break :blk false;
         };
@@ -1137,7 +1157,7 @@ pub const Client = struct {
         if (chain.len == 0) return error.EmptyCertificateChain;
         try rejectDisallowedCerts(chain, self.disallowed_certs);
         if (!self.skip_cert_verify_for_test or self.windows_chain_policy) {
-            const path = try verifyChainToTrustAnchorsPath(chain, self.trust_anchors, self.server_name, self.now_unix_seconds);
+            const path = try verifyChainToTrustAnchorsPathWithPolicy(chain, self.trust_anchors, self.server_name, self.now_unix_seconds, self.verify_policy);
             if (self.windows_chain_policy) {
                 if (builtin.os.tag != .windows) return error.BadCertificate;
                 // Windows judges the path the Zig verifier built (leaf, chosen
@@ -1146,7 +1166,9 @@ pub const Client = struct {
             }
             // OCSP/CRL use the leaf's issuer on the validated path, which may
             // be out of wire order or the external anchor itself.
-            try self.captureLeafRevocationInputs(chain[0], path.leafIssuer());
+            if (!self.verify_policy.allow_revoked) {
+                try self.captureLeafRevocationInputs(chain[0], path.leafIssuer());
+            }
         }
         if (self.server_leaf_der) |old| self.allocator.free(old);
         self.server_leaf_der = try self.allocator.dupe(u8, chain[0]);
@@ -1187,7 +1209,7 @@ pub const Client = struct {
         const staple = try parseCertificateStatusOcsp(body);
         const copy = try self.allocator.dupe(u8, staple);
         errdefer self.allocator.free(copy);
-        if (self.skip_cert_verify_for_test) {
+        if (self.skip_cert_verify_for_test or self.verify_policy.allow_revoked) {
             self.ocsp_staple = copy;
             return;
         }
@@ -1634,25 +1656,38 @@ fn verifyChainToTrustAnchors(chain: []const []const u8, anchors: []const []const
 /// Returns that path so revocation and CT checks use the leaf's actual
 /// issuer rather than whatever certificate happened to be second on the wire.
 fn verifyChainToTrustAnchorsPath(chain: []const []const u8, anchors: []const []const u8, server_name: []const u8, now: ?i64) Error!x509_verify.TrustedPath {
+    return verifyChainToTrustAnchorsPathWithPolicy(chain, anchors, server_name, now, .{});
+}
+
+fn verifyChainToTrustAnchorsPathWithPolicy(chain: []const []const u8, anchors: []const []const u8, server_name: []const u8, now: ?i64, policy: VerifyPolicy) Error!x509_verify.TrustedPath {
     if (chain.len == 0) return error.EmptyCertificateChain;
-    if (anchors.len == 0) return error.UnknownCa;
     const leaf = try x509.parse(chain[0]);
-    if (!dnsNameMatchesCert(server_name, leaf)) return error.CertificateNameMismatch;
-    // Reject expired / not-yet-valid leaf certificates when a clock is supplied.
-    if (now) |t| try x509_verify.validateParsedAt(leaf, t);
-    // The leaf must be usable for TLS server authentication: when an
-    // ExtendedKeyUsage extension is present it has to list serverAuth (or
-    // anyExtendedKeyUsage). Absent EKU is permitted (unrestricted).
+    if (policy.check_hostname and !dnsNameMatchesCert(server_name, leaf)) return error.CertificateNameMismatch;
+    if (now) |t| {
+        if (!policy.allow_not_yet_valid and t < leaf.not_before.epoch_seconds) return error.NotYetValid;
+        if (!policy.allow_expired and t > leaf.not_after.epoch_seconds) return error.Expired;
+    }
     if (leaf.eku_present and !leaf.eku_server_auth) return error.BadCertificate;
-    // KeyUsage, when present, must allow digitalSignature. This runs while the
-    // Certificate message is checked, before CertificateVerify.
     if (leaf.key_usage_present and !leaf.key_usage_digital_signature) return error.BadCertificate;
-    // Path building + per-path policy (basicConstraints, CA KeyUsage/EKU,
-    // validity, NameConstraints incl. the accepted name, pathLenConstraint,
-    // and the anchor's own constraints) are shared with the TLS 1.3 client.
-    // The signature primitive covers the full sig-alg set (RSA PKCS#1
-    // SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519).
-    return x509_verify.buildServerPath(chain, anchors, server_name, now);
+
+    const eff_name: ?[]const u8 = if (policy.check_hostname) server_name else null;
+    const eff_now: ?i64 = if (policy.allow_expired or policy.allow_not_yet_valid) null else now;
+
+    if (anchors.len == 0) {
+        if (policy.allow_self_signed and chain.len == 1) {
+            return try x509_verify.verifySelfSignedLeaf(chain[0]);
+        }
+        return error.UnknownCa;
+    }
+
+    const path = x509_verify.buildServerPath(chain, anchors, eff_name, eff_now) catch |err| {
+        if (policy.allow_self_signed and err == error.UnknownCa and chain.len == 1) {
+            return try x509_verify.verifySelfSignedLeaf(chain[0]);
+        }
+        return err;
+    };
+    if (path.len > @as(usize, policy.max_depth) + 1) return error.BadCertificate;
+    return path;
 }
 
 fn dnsNameMatchesCert(server_name: []const u8, cert: x509.Certificate) bool {

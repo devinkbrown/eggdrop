@@ -252,6 +252,8 @@ pub const Config = struct {
     now_unix_seconds: i64 = 0,
     /// Lifetime advertised in NewSessionTicket and enforced on resume.
     ticket_lifetime_seconds: u32 = 7200,
+    /// Pre-handshake cipher suite bitmask indexed against `tls12.allowed_suites`.
+    allowed_cipher_mask: u8 = 0b111111,
 };
 
 pub const FeedResult = union(enum) {
@@ -1099,6 +1101,13 @@ pub const Server = struct {
             if (wire == suite_fallback_scsv) return error.InappropriateFallback;
             const suite = tls12.CipherSuite.fromWire(wire) catch continue;
             if (!suiteMatchesAuth(suite, auth)) continue;
+            const mask_ok = blk: {
+                for (tls12.allowed_suites, 0..) |allowed, idx| {
+                    if (allowed == suite) break :blk (self.config.allowed_cipher_mask & (@as(u8, 1) << @intCast(idx))) != 0;
+                }
+                break :blk false;
+            };
+            if (!mask_ok) continue;
             if (selected == null) selected = suite;
         }
         self.selected_suite = selected orelse return error.UnsupportedCipherSuite;

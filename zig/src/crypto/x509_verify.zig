@@ -468,6 +468,17 @@ pub fn validateServerPath(path: []const []const u8, anchor_der: []const u8, serv
     try enforceExternalAnchorFor(path, anchor_der, server_name);
 }
 
+pub fn verifySelfSignedLeaf(leaf_der: []const u8) PathError!TrustedPath {
+    const info = try linkInfo(leaf_der);
+    if (!namesEqual(info.issuer_der, info.subject_der)) return error.UnknownCa;
+    try verifySignedBy(info, info);
+    var tp = TrustedPath{};
+    tp.certs[0] = leaf_der;
+    tp.len = 1;
+    tp.anchor = leaf_der;
+    return tp;
+}
+
 /// Build and validate a path from `chain[0]` (the leaf, already checked by
 /// the caller) to one of `anchors`. Returns the first path that passes
 /// `validateServerPath`; otherwise the first validation error seen, or

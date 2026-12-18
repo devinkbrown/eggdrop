@@ -8,6 +8,7 @@ const std = @import("std");
 const socket = @import("socket.zig");
 const tls_client = @import("../crypto/tls_client.zig");
 const tls_server = @import("../crypto/tls_server.zig");
+const tls12 = @import("../crypto/tls12.zig");
 const tls12_client = @import("../crypto/tls12_client.zig");
 const tls12_server = @import("../crypto/tls12_server.zig");
 const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
@@ -33,6 +34,13 @@ pub const VerifyMode = enum {
     verify_peer,
     certfp_pin,
 };
+
+pub const SSL_VERIFY_ENABLE: u8 = 1;
+pub const SSL_VERIFY_ALLOW_SELF_SIGNED: u8 = 2;
+pub const SSL_VERIFY_SKIP_HOSTNAME: u8 = 4;
+pub const SSL_VERIFY_ALLOW_EXPIRED: u8 = 8;
+pub const SSL_VERIFY_ALLOW_NOT_YET_VALID: u8 = 16;
+pub const SSL_VERIFY_ALLOW_REVOKED: u8 = 32;
 
 pub const SigningKeyOwned = union(enum) {
     ed25519: Ed25519.KeyPair,
@@ -149,6 +157,7 @@ pub const TlsContext = struct {
     trust_anchors: [][]u8 = &.{},
     protocols: ProtocolVersion = .tls12_and_tls13,
     verify_mode: VerifyMode = .none,
+    verify_flags: u8 = 0,
     max_depth: u8 = 9,
     alpn_protocols: []const []const u8 = &.{},
     ciphers: []u8 = &.{},
@@ -434,12 +443,33 @@ pub const TlsContext = struct {
         return isCertExpired(self.cert_chain[0], now_unix);
     }
 
+    pub fn cipherMask13(spec: []const u8) u8 {
+        if (spec.len == 0) return 0b111;
+        var mask: u8 = 0;
+        if (cipherAllowedBySpec(spec, "TLS_AES_128_GCM_SHA256")) mask |= 0b001;
+        if (cipherAllowedBySpec(spec, "TLS_AES_256_GCM_SHA384")) mask |= 0b010;
+        if (cipherAllowedBySpec(spec, "TLS_CHACHA20_POLY1305_SHA256")) mask |= 0b100;
+        return mask;
+    }
+
+    pub fn cipherMask12(spec: []const u8) u8 {
+        if (spec.len == 0) return 0b111111;
+        var mask: u8 = 0;
+        for (tls12.allowed_suites, 0..) |suite, idx| {
+            if (cipherAllowedBySpec(spec, suite.name())) mask |= @as(u8, 1) << @intCast(idx);
+        }
+        return mask;
+    }
+
     pub fn serverConfig13(self: *const TlsContext, request_client_cert: bool) !tls_server.Config {
         if (self.cert_chain.len == 0 or self.signing_key == null) return error.NoCertificateConfigured;
+        const mask = cipherMask13(self.ciphers);
+        if (self.ciphers.len > 0 and mask == 0) return error.CipherNotAllowed;
         var cfg = tls_server.Config{
             .cert_chain = self.cert_chain,
             .alpn_protocols = self.alpn_protocols,
             .request_client_cert = request_client_cert,
+            .allowed_cipher_mask = mask,
         };
         switch (self.signing_key.?) {
             .ed25519 => |kp| cfg.signing_key = kp,
@@ -451,10 +481,13 @@ pub const TlsContext = struct {
 
     pub fn serverConfig12(self: *const TlsContext, request_client_cert: bool) !tls12_server.Config {
         if (self.cert_chain.len == 0 or self.signing_key == null) return error.NoCertificateConfigured;
+        const mask = cipherMask12(self.ciphers);
+        if (self.ciphers.len > 0 and mask == 0) return error.CipherNotAllowed;
         var cfg = tls12_server.Config{
             .cert_chain = self.cert_chain,
             .alpn_protocols = self.alpn_protocols,
             .request_client_cert = request_client_cert,
+            .allowed_cipher_mask = mask,
         };
         switch (self.signing_key.?) {
             .ecdsa_p256 => |kp| cfg.ecdsa_p256_signing_key = kp,
@@ -482,6 +515,7 @@ pub const ReadResult = union(enum) {
 pub const ClientConnectOptions = struct {
     server_name: []const u8,
     verify_mode: ?VerifyMode = null,
+    verify_flags: ?u8 = null,
     expected_certfp_sha256: ?[]const u8 = null,
     force_version: ?ProtocolVersion = null,
     now_unix_seconds: ?i64 = null,
@@ -492,6 +526,7 @@ pub const ClientConnectOptions = struct {
 pub const ServerAcceptOptions = struct {
     force_version: ?ProtocolVersion = null,
     request_client_cert: bool = false,
+    verify_flags: ?u8 = null,
 };
 
 pub const TlsStream = struct {
@@ -536,35 +571,68 @@ pub const TlsStream = struct {
         }
         errdefer if (stream.cipher_spec) |cs| allocator.free(cs);
 
+        const raw_vflags: u8 = if (opts.verify_flags) |vf|
+            vf
+        else if (opts.verify_mode) |vm| switch (vm) {
+            .verify_peer => SSL_VERIFY_ENABLE,
+            .none => 0,
+            .certfp_pin => ctx.verify_flags,
+        } else if (ctx.verify_flags != 0)
+            ctx.verify_flags
+        else switch (ctx.verify_mode) {
+            .verify_peer => SSL_VERIFY_ENABLE,
+            .none, .certfp_pin => 0,
+        };
+        const skip_verify = (raw_vflags & SSL_VERIFY_ENABLE) == 0 or
+            (vmode == .certfp_pin and ctx.trust_anchors.len == 0 and (raw_vflags & SSL_VERIFY_ALLOW_SELF_SIGNED) == 0);
+
         switch (ver) {
             .tls12_only => {
+                const mask12 = TlsContext.cipherMask12(ctx.ciphers);
+                if (ctx.ciphers.len > 0 and mask12 == 0) return error.CipherNotAllowed;
                 var c = try tls12_client.Client.init(allocator, .{
                     .server_name = opts.server_name,
                     .trust_anchors = ctx.trust_anchors,
                     .alpn_protocols = alpn,
                     .now_unix_seconds = now_s,
+                    .allowed_cipher_mask = mask12,
+                    .verify_policy = .{
+                        .check_hostname = (raw_vflags & SSL_VERIFY_SKIP_HOSTNAME) == 0,
+                        .allow_self_signed = (raw_vflags & SSL_VERIFY_ALLOW_SELF_SIGNED) != 0,
+                        .allow_expired = (raw_vflags & SSL_VERIFY_ALLOW_EXPIRED) != 0,
+                        .allow_not_yet_valid = (raw_vflags & SSL_VERIFY_ALLOW_NOT_YET_VALID) != 0,
+                        .allow_revoked = (raw_vflags & SSL_VERIFY_ALLOW_REVOKED) != 0,
+                        .max_depth = ctx.max_depth,
+                    },
                 });
                 errdefer c.deinit();
-                if (vmode == .none or (vmode == .certfp_pin and ctx.trust_anchors.len == 0)) {
-                    c.disableServerCertVerification();
-                }
+                if (skip_verify) c.disableServerCertVerification();
                 const ch = try c.start();
                 defer allocator.free(ch);
                 try stream.tx_queue.enqueue(ch);
                 stream.engine = .{ .tls12_client = c };
             },
             .tls13_only, .tls12_and_tls13 => {
+                const mask13 = TlsContext.cipherMask13(ctx.ciphers);
+                if (ctx.ciphers.len > 0 and mask13 == 0) return error.CipherNotAllowed;
                 var c = try tls_client.Client.init(allocator, .{
                     .server_name = opts.server_name,
                     .trust_anchors = ctx.trust_anchors,
                     .alpn_protocols = alpn,
                     .now_unix_seconds = now_s,
                     .grease = opts.grease,
+                    .allowed_cipher_mask = mask13,
+                    .verify_policy = .{
+                        .check_hostname = (raw_vflags & SSL_VERIFY_SKIP_HOSTNAME) == 0,
+                        .allow_self_signed = (raw_vflags & SSL_VERIFY_ALLOW_SELF_SIGNED) != 0,
+                        .allow_expired = (raw_vflags & SSL_VERIFY_ALLOW_EXPIRED) != 0,
+                        .allow_not_yet_valid = (raw_vflags & SSL_VERIFY_ALLOW_NOT_YET_VALID) != 0,
+                        .allow_revoked = (raw_vflags & SSL_VERIFY_ALLOW_REVOKED) != 0,
+                        .max_depth = ctx.max_depth,
+                    },
                 });
                 errdefer c.deinit();
-                if (vmode == .none or (vmode == .certfp_pin and ctx.trust_anchors.len == 0)) {
-                    c.disableServerCertVerification();
-                }
+                if (skip_verify) c.disableServerCertVerification();
                 const ch = try c.start();
                 defer allocator.free(ch);
                 try stream.tx_queue.enqueue(ch);
@@ -1260,14 +1328,110 @@ test "TlsContext.cipherAllowedBySpec and TlsStream enforce ssl-ciphers policy at
 
         var srv_tls = try TlsStream.initServer(a, &srv_ctx, .{ .force_version = .tls13_only });
         defer srv_tls.deinit();
-        var cli_tls = try TlsStream.initClient(a, &cli_ctx_deny, .{
+        try std.testing.expectError(error.CipherNotAllowed, TlsStream.initClient(a, &cli_ctx_deny, .{
             .server_name = "cipher.test.local",
             .verify_mode = .verify_peer,
             .force_version = .tls13_only,
             .now_unix_seconds = 1_750_000_000,
-        });
-        defer cli_tls.deinit();
-
-        try std.testing.expectError(error.CipherNotAllowed, driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd));
+        }));
     }
+}
+
+test "Pre-handshake cipher negotiation and granular Eggdrop ssl-verify bitmasks" {
+    const a = std.testing.allocator;
+    const kp = try ecdsa_p256.generateDeterministic(@splat(0x44));
+    var cert_buf: [1024]u8 = undefined;
+    // Validity window: [1_704_067_200, 1_924_991_999]
+    const cert_der = try x509_selfsign.buildSelfSignedEcdsaP256(&cert_buf, .{
+        .common_name = "policy.test.local",
+        .dns_names = &.{"policy.test.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x0B, 0x0C },
+        .key_pair = kp,
+        .is_ca = false,
+    });
+    var cert_pem_buf: [2048]u8 = undefined;
+    const cert_pem = try pem.encode(&cert_pem_buf, "CERTIFICATE", cert_der);
+
+    var sec1_der: [39]u8 = undefined;
+    sec1_der[0] = 0x30;
+    sec1_der[1] = 37;
+    sec1_der[2] = 0x02;
+    sec1_der[3] = 0x01;
+    sec1_der[4] = 0x01;
+    sec1_der[5] = 0x04;
+    sec1_der[6] = 32;
+    @memcpy(sec1_der[7..39], &kp.secret_key.bytes);
+    var key_pem_buf: [256]u8 = undefined;
+    const key_pem = try pem.encode(&key_pem_buf, "EC PRIVATE KEY", &sec1_der);
+
+    // 1. Pre-handshake cipher negotiation: force TLS_AES_256_GCM_SHA384 on TLS 1.3 and ChaCha20 on TLS 1.2
+    var srv_ctx = TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(cert_pem, key_pem);
+
+    const runHandshakeWithOpts = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            sctx: *const TlsContext,
+            ciphers: []const u8,
+            ver: ProtocolVersion,
+            server_name: []const u8,
+            vflags: u8,
+            now_s: i64,
+        ) ![]const u8 {
+            var cli_ctx = TlsContext.init(alloc);
+            defer cli_ctx.deinit();
+            try cli_ctx.setCiphers(ciphers);
+
+            var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+            defer listener.deinit();
+            const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+            defer socket.closeFd(conn.fd);
+            var srv_fd: std.posix.fd_t = -1;
+            for (0..50) |_| {
+                if (try listener.accept()) |acc| {
+                    srv_fd = acc.fd;
+                    break;
+                }
+                socket.sleepMs(1);
+            }
+            defer socket.closeFd(srv_fd);
+
+            var srv_tls = try TlsStream.initServer(alloc, sctx, .{ .force_version = ver });
+            defer srv_tls.deinit();
+            var cli_tls = try TlsStream.initClient(alloc, &cli_ctx, .{
+                .server_name = server_name,
+                .verify_flags = vflags,
+                .force_version = ver,
+                .now_unix_seconds = now_s,
+            });
+            defer cli_tls.deinit();
+
+            try driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+            return cli_tls.negotiatedCipherName().?;
+        }
+    }.run;
+
+    // Pre-handshake AES-256-GCM negotiation on TLS 1.3 (even when server prefers AES-128 by default)
+    const c13 = try runHandshakeWithOpts(a, &srv_ctx, "TLS_AES_256_GCM_SHA384", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_750_000_000);
+    try std.testing.expectEqualStrings("TLS_AES_256_GCM_SHA384", c13);
+
+    // Pre-handshake ChaCha20 negotiation on TLS 1.2
+    const c12 = try runHandshakeWithOpts(a, &srv_ctx, "ECDHE-ECDSA-CHACHA20-POLY1305", .tls12_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_750_000_000);
+    try std.testing.expectEqualStrings("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", c12);
+
+    // 2. Granular ssl-verify bitmask:
+    // Bit 1 without bit 2 rejects self-signed cert (UnknownCa)
+    try std.testing.expectError(error.UnknownCa, runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE, 1_750_000_000));
+    // Bit 1|2 rejects wrong hostname, bit 1|2|4 skips hostname check
+    try std.testing.expectError(error.CertificateNameMismatch, runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "wrong.host", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_750_000_000));
+    _ = try runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "wrong.host", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED | SSL_VERIFY_SKIP_HOSTNAME, 1_750_000_000);
+    // Bit 1|2 rejects expired cert (now > not_after), bit 1|2|8 allows expired
+    try std.testing.expectError(error.Expired, runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_950_000_000));
+    _ = try runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED | SSL_VERIFY_ALLOW_EXPIRED, 1_950_000_000);
+    // Bit 1|2 rejects not-yet-valid cert (now < not_before), bit 1|2|16 allows not-yet-valid
+    try std.testing.expectError(error.NotYetValid, runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_600_000_000));
+    _ = try runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED | SSL_VERIFY_ALLOW_NOT_YET_VALID, 1_600_000_000);
 }

@@ -305,6 +305,19 @@ pub const Options = struct {
     /// byte-identical. This is a fail-CLOSED policy — enable it only where the
     /// peer is expected to serve publicly-logged certificates.
     require_sct: u8 = 0,
+    /// Pre-handshake cipher suite bitmask (`0b001`=AES-128-GCM, `0b010`=AES-256-GCM, `0b100`=ChaCha20-Poly1305).
+    allowed_cipher_mask: u8 = 0b111,
+    /// Granular certificate verification policy (defaults to strict RFC 5280 / 8446 checks).
+    verify_policy: VerifyPolicy = .{},
+};
+
+pub const VerifyPolicy = struct {
+    check_hostname: bool = true,
+    allow_self_signed: bool = false,
+    allow_expired: bool = false,
+    allow_not_yet_valid: bool = false,
+    allow_revoked: bool = false,
+    max_depth: u8 = 9,
 };
 
 pub const FeedResult = union(enum) {
@@ -692,6 +705,8 @@ pub const Client = struct {
     force_aes128_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Test-only: constrain the authenticated offer before transcript building.
     force_chacha_only_for_test: bool = false,
+    allowed_cipher_mask: u8 = 0b111,
+    verify_policy: VerifyPolicy = .{},
 
     /// Optional PSK resumption offer loaded from a serialized session ticket.
     resume_offer: ?ResumeOffer = null,
@@ -818,6 +833,8 @@ pub const Client = struct {
             .require_crl = options.require_crl,
             .verify_time = options.now_unix_seconds,
             .offer_raw_public_key = options.offer_raw_public_key,
+            .allowed_cipher_mask = options.allowed_cipher_mask,
+            .verify_policy = options.verify_policy,
             .x25519_pair = try kx.X25519Kx.generateDeterministic(seed),
             .p256_pair = try ecdh_p256.generate(),
             .hybrid_pair = try kx.HybridKx.generateDeterministic(hy_seed),
@@ -2079,20 +2096,46 @@ pub const Client = struct {
         try eb.addTyped(.signature_algorithms_cert, body);
     }
 
+    fn suiteBit(suite: CipherSuite) u8 {
+        return switch (suite) {
+            .tls_aes_128_gcm_sha256 => 0b001,
+            .tls_aes_256_gcm_sha384 => 0b010,
+            .tls_chacha20_poly1305_sha256 => 0b100,
+        };
+    }
+
     fn offeredSuite(self: *const Client, suite: CipherSuite) bool {
         const aes128 = if (builtin.is_test) self.force_aes128_only_for_test else false;
         const wire = @backingInt(suite);
         if (aes128) return wire == 0x1301;
         if (self.force_chacha_only_for_test) return wire == 0x1303;
         if (self.force_aes256_only_for_test) return wire == 0x1302;
-        return wire == 0x1302 or wire == 0x1303 or wire == 0x1301;
+        return (self.allowed_cipher_mask & suiteBit(suite)) != 0;
     }
 
     fn appendOfferedCipherSuites(self: *Client, body: *std.ArrayList(u8)) Error!void {
         const aes128 = if (builtin.is_test) self.force_aes128_only_for_test else false;
         const forced = @as(u8, @intFromBool(aes128)) + @intFromBool(self.force_chacha_only_for_test) + @intFromBool(self.force_aes256_only_for_test);
         if (forced > 1) return error.BadState;
-        const suites: []const u16 = if (aes128) &.{0x1301} else if (self.force_chacha_only_for_test) &.{0x1303} else if (self.force_aes256_only_for_test) &.{0x1302} else &.{ 0x1302, 0x1303, 0x1301 };
+        var filtered_buf: [3]u16 = undefined;
+        var filtered_len: usize = 0;
+        const suites: []const u16 = if (aes128)
+            &.{0x1301}
+        else if (self.force_chacha_only_for_test)
+            &.{0x1303}
+        else if (self.force_aes256_only_for_test)
+            &.{0x1302}
+        else blk: {
+            const order = [_]CipherSuite{ .tls_aes_256_gcm_sha384, .tls_chacha20_poly1305_sha256, .tls_aes_128_gcm_sha256 };
+            for (order) |cs| {
+                if ((self.allowed_cipher_mask & suiteBit(cs)) != 0) {
+                    filtered_buf[filtered_len] = @backingInt(cs);
+                    filtered_len += 1;
+                }
+            }
+            if (filtered_len == 0) return error.UnsupportedCipherSuite;
+            break :blk filtered_buf[0..filtered_len];
+        };
         // RFC 8701 §3.1: a GREASE cipher suite leads the list when enabled.
         const grease = self.greaseValue(.cipher_suite);
         const count = suites.len + @intFromBool(grease != null);
@@ -2892,7 +2935,7 @@ pub const Client = struct {
         // Without verification only the wire order is available.
         var leaf_issuer_der: []const u8 = if (chain.len > 1) chain[1] else chain[0];
         if (!self.skip_cert_verify_for_test or self.windows_chain_policy) {
-            const path = try verifyChainToTrustAnchorsPath(chain, self.trust_anchors, self.effectiveVerifyName(), self.verify_time);
+            const path = try verifyChainToTrustAnchorsPathWithPolicy(chain, self.trust_anchors, self.effectiveVerifyName(), self.verify_time, self.verify_policy);
             leaf_issuer_der = path.leafIssuer();
             if (self.windows_chain_policy) {
                 if (builtin.os.tag != .windows) return error.BadCertificate;
@@ -2906,18 +2949,22 @@ pub const Client = struct {
             try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
         }
         if (leaf_ocsp_staple) |staple| {
-            const leaf = try x509.parse(chain[0]);
-            const issuer = try x509.parse(leaf_issuer_der);
-            try verifyOcspStapleForLeaf(staple, issuer.spki_der, .{
-                .issuer_name_der = issuer.subject_der,
-                .issuer_key_bytes = issuer.subject_public_key,
-                .serial_der = leaf.serial_der,
-            }, self.verify_time);
+            if (!self.verify_policy.allow_revoked) {
+                const leaf = try x509.parse(chain[0]);
+                const issuer = try x509.parse(leaf_issuer_der);
+                try verifyOcspStapleForLeaf(staple, issuer.spki_der, .{
+                    .issuer_name_der = issuer.subject_der,
+                    .issuer_key_bytes = issuer.subject_public_key,
+                    .serial_der = leaf.serial_der,
+                }, self.verify_time);
+            }
         }
         if (self.crl) |crl_der| {
-            const leaf = try x509.parse(chain[0]);
-            const issuer_parts = try extractCertParts(leaf_issuer_der);
-            try checkCrlRevocation(crl_der, issuer_parts.spki_der, leaf.serial_der, self.verify_time, self.require_crl);
+            if (!self.verify_policy.allow_revoked) {
+                const leaf = try x509.parse(chain[0]);
+                const issuer_parts = try extractCertParts(leaf_issuer_der);
+                try checkCrlRevocation(crl_der, issuer_parts.spki_der, leaf.serial_der, self.verify_time, self.require_crl);
+            }
         }
         // Opt-in SCT (Certificate Transparency) verification, pooling SCTs from
         // ALL THREE RFC 6962 §3 sources — the embedded X.509 extension (precert
@@ -4298,25 +4345,38 @@ fn verifyChainToTrustAnchors(chain: []const []const u8, anchors: []const []const
 /// Returns that path so revocation and CT checks use the leaf's actual
 /// issuer rather than whatever certificate happened to be second on the wire.
 fn verifyChainToTrustAnchorsPath(chain: []const []const u8, anchors: []const []const u8, server_name: []const u8, now: ?i64) Error!x509_verify.TrustedPath {
+    return verifyChainToTrustAnchorsPathWithPolicy(chain, anchors, server_name, now, .{});
+}
+
+fn verifyChainToTrustAnchorsPathWithPolicy(chain: []const []const u8, anchors: []const []const u8, server_name: []const u8, now: ?i64, policy: VerifyPolicy) Error!x509_verify.TrustedPath {
     if (chain.len == 0) return error.EmptyCertificateChain;
-    if (anchors.len == 0) return error.UnknownCa;
     const leaf = try x509.parse(chain[0]);
-    if (!dnsNameMatchesCert(server_name, leaf)) return error.CertificateNameMismatch;
-    // Reject expired / not-yet-valid leaf certificates when a clock is supplied.
-    if (now) |t| try x509_verify.validateParsedAt(leaf, t);
-    // The leaf must be usable for TLS server authentication: when an
-    // ExtendedKeyUsage extension is present it has to list serverAuth (or
-    // anyExtendedKeyUsage). Absent EKU is permitted (unrestricted).
+    if (policy.check_hostname and !dnsNameMatchesCert(server_name, leaf)) return error.CertificateNameMismatch;
+    if (now) |t| {
+        if (!policy.allow_not_yet_valid and t < leaf.not_before.epoch_seconds) return error.NotYetValid;
+        if (!policy.allow_expired and t > leaf.not_after.epoch_seconds) return error.Expired;
+    }
     if (leaf.eku_present and !leaf.eku_server_auth) return error.BadCertificate;
-    // KeyUsage, when present, must allow digitalSignature. This runs while the
-    // Certificate message is checked, before CertificateVerify.
     if (leaf.key_usage_present and !leaf.key_usage_digital_signature) return error.BadCertificate;
-    // Path building + per-path policy (basicConstraints, CA KeyUsage/EKU,
-    // validity, NameConstraints incl. the accepted name, pathLenConstraint,
-    // and the anchor's own constraints) are shared with the TLS 1.2 client.
-    // The signature primitive covers the full sig-alg set (RSA PKCS#1
-    // SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519).
-    return x509_verify.buildServerPath(chain, anchors, server_name, now);
+
+    const eff_name: ?[]const u8 = if (policy.check_hostname) server_name else null;
+    const eff_now: ?i64 = if (policy.allow_expired or policy.allow_not_yet_valid) null else now;
+
+    if (anchors.len == 0) {
+        if (policy.allow_self_signed and chain.len == 1) {
+            return try x509_verify.verifySelfSignedLeaf(chain[0]);
+        }
+        return error.UnknownCa;
+    }
+
+    const path = x509_verify.buildServerPath(chain, anchors, eff_name, eff_now) catch |err| {
+        if (policy.allow_self_signed and err == error.UnknownCa and chain.len == 1) {
+            return try x509_verify.verifySelfSignedLeaf(chain[0]);
+        }
+        return err;
+    };
+    if (path.len > @as(usize, policy.max_depth) + 1) return error.BadCertificate;
+    return path;
 }
 
 fn dnsNameMatchesCert(server_name: []const u8, cert: x509.Certificate) bool {

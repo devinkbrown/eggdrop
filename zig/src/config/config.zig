@@ -173,6 +173,7 @@ pub const BehaviourConfig = struct {
     wait_split: u32 = 600,
     wait_info: u32 = 180,
     ident_timeout: u32 = 5,
+    worker_threads: u16 = 0,
     console_flags: []u8,
 };
 
@@ -843,6 +844,8 @@ pub fn loadToml(allocator: std.mem.Allocator, text: []const u8) !EggConfig {
     readOptU32(&doc, "behaviour.wait_split", &cfg.behaviour.wait_split);
     readOptU32(&doc, "behaviour.wait_info", &cfg.behaviour.wait_info);
     readOptU32(&doc, "behaviour.ident_timeout", &cfg.behaviour.ident_timeout);
+    readOptU16(&doc, "behaviour.worker_threads", &cfg.behaviour.worker_threads);
+    readOptU16(&doc, "runtime.worker_threads", &cfg.behaviour.worker_threads);
     try readOptStr(&cfg, &doc, "behaviour.console_flags", &cfg.behaviour.console_flags);
 
     // [irc] + [server]

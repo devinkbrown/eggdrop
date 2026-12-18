@@ -142,6 +142,7 @@ const VAR_MAP = [_]VarMapping{
     .{ .conf_name = "wait-split", .section = "behaviour", .toml_key = "wait_split" },
     .{ .conf_name = "wait-info", .section = "behaviour", .toml_key = "wait_info" },
     .{ .conf_name = "ident-timeout", .section = "behaviour", .toml_key = "ident_timeout" },
+    .{ .conf_name = "worker-threads", .section = "behaviour", .toml_key = "worker_threads" },
     .{ .conf_name = "console", .section = "behaviour", .toml_key = "console_flags" },
     .{ .conf_name = "use-telnet-banner", .section = "behaviour", .toml_key = "use_telnet_banner" },
     .{ .conf_name = "force-expire", .section = "behaviour", .toml_key = "force_expire" },

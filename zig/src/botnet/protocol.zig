@@ -189,6 +189,10 @@ pub const BotnetEngine = struct {
     allocator: std.mem.Allocator,
     bot: *script.egg_api.BotState,
     tls_ctx: ?*net.tls_stream.TlsContext = null,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
+    shutting_down: bool = false,
+    dns_req_seq: u64 = 0,
+    pending_links: std.ArrayList(*PendingBotLink) = .empty,
     share: share_mod.ShareEngine,
 
     listener: ?net.socket.ListenerSocket = null,
@@ -226,6 +230,11 @@ pub const BotnetEngine = struct {
         self.tand_bots.deinit(self.allocator);
         for (self.party.items) |*pm| pm.deinit(self.allocator);
         self.party.deinit(self.allocator);
+        for (self.pending_links.items) |pl| {
+            self.allocator.free(pl.bot_nick);
+            self.allocator.destroy(pl);
+        }
+        self.pending_links.deinit(self.allocator);
         self.share.deinit();
     }
 
@@ -256,7 +265,8 @@ pub const BotnetEngine = struct {
             const ctx = self.tls_ctx orelse return error.MissingTlsContext;
             link.tls = try net.tls_stream.TlsStream.initClient(self.allocator, ctx, .{
                 .server_name = u.handle,
-                .verify_mode = if (self.bot.config.ssl.verify_bots != 0) .verify_peer else .none,
+                .verify_mode = if ((self.bot.config.ssl.verify_bots & 1) != 0) .verify_peer else .none,
+                .verify_flags = @truncate(self.bot.config.ssl.verify_bots),
             });
         }
         try self.links.append(self.allocator, link);
@@ -371,12 +381,66 @@ pub const BotnetEngine = struct {
         try self.sendTandBut(null, line);
     }
 
+    const PendingBotLink = struct {
+        eng: *BotnetEngine,
+        req_id: u64,
+        bot_nick: []u8,
+        port: u16,
+        use_tls: bool,
+    };
+
+    fn onBotDnsResolved(raw: ?*anyopaque, req_id: u64, _: []const u8, addr_opt: ?core.cidr.IpAddr) void {
+        const pl: *PendingBotLink = @ptrCast(@alignCast(raw.?));
+        const self = pl.eng;
+        // Remove from pending_links
+        for (self.pending_links.items, 0..) |item, idx| {
+            if (item == pl) {
+                _ = self.pending_links.orderedRemove(idx);
+                break;
+            }
+        }
+        defer {
+            self.allocator.free(pl.bot_nick);
+            self.allocator.destroy(pl);
+        }
+        if (self.shutting_down or pl.req_id != req_id) return;
+        const ip = addr_opt orelse return;
+        _ = self.connectBot(pl.bot_nick, ip, pl.port, pl.use_tls) catch {};
+    }
+
     pub fn linkBotByHandle(self: *BotnetEngine, bot_nick: []const u8) !void {
         const u = self.bot.users.getByHandle(bot_nick) orelse return error.UnknownBot;
         if (!u.isBot()) return error.NotABot;
         const ba = u.botaddr orelse return error.NoBotAddress;
         const port: u16 = if (ba.relay_port > 0) ba.relay_port else ba.telnet_port;
         if (port == 0) return error.NoBotAddress;
+        if (self.worker_pool) |wp| {
+            if (wp.lookupCachedOrLiteral(ba.address)) |ip| {
+                _ = try self.connectBot(u.handle, ip, port, ba.ssl_bot);
+                return;
+            }
+            self.dns_req_seq +%= 1;
+            const pl = try self.allocator.create(PendingBotLink);
+            errdefer self.allocator.destroy(pl);
+            pl.* = .{
+                .eng = self,
+                .req_id = self.dns_req_seq,
+                .bot_nick = try self.allocator.dupe(u8, u.handle),
+                .port = port,
+                .use_tls = ba.ssl_bot,
+            };
+            errdefer self.allocator.free(pl.bot_nick);
+            try self.pending_links.append(self.allocator, pl);
+            _ = wp.resolveHostAsync(ba.address, self.bot.config.network.prefer_ipv6, pl.req_id, onBotDnsResolved, pl) catch |err| {
+                if (self.pending_links.items.len > 0 and self.pending_links.items[self.pending_links.items.len - 1] == pl) {
+                    _ = self.pending_links.pop();
+                }
+                self.allocator.free(pl.bot_nick);
+                self.allocator.destroy(pl);
+                return err;
+            };
+            return;
+        }
         const ip = try net.dns.resolveHostSync(self.allocator, ba.address, self.bot.config.network.prefer_ipv6);
         _ = try self.connectBot(u.handle, ip, port, ba.ssl_bot);
     }
@@ -825,7 +889,8 @@ pub const BotnetEngine = struct {
                         if (nw == 0) break;
                     }
                     link.tls = try net.tls_stream.TlsStream.initServer(self.allocator, tctx, .{
-                        .request_client_cert = (self.bot.config.ssl.verify_bots != 0),
+                        .request_client_cert = ((self.bot.config.ssl.verify_bots & 1) != 0),
+                        .verify_flags = @truncate(self.bot.config.ssl.verify_bots),
                     });
                     link.use_tls = true;
                     return;
@@ -839,7 +904,8 @@ pub const BotnetEngine = struct {
                     const sni = if (link.expected_nick.len > 0) link.expected_nick else link.bot_nick;
                     link.tls = try net.tls_stream.TlsStream.initClient(self.allocator, tctx, .{
                         .server_name = sni,
-                        .verify_mode = if (self.bot.config.ssl.verify_bots != 0) .verify_peer else .none,
+                        .verify_mode = if ((self.bot.config.ssl.verify_bots & 1) != 0) .verify_peer else .none,
+                        .verify_flags = @truncate(self.bot.config.ssl.verify_bots),
                     });
                     link.use_tls = true;
                 }

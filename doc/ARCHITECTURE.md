@@ -11,7 +11,7 @@ Zigdrop (`zig/src/`) implements the complete Eggdrop runtime as a cohesive Zig c
 | Protocol Codecs | `proto/` | Zero-copy/pure-Zig X.509/ASN.1, DNS wire, TOML parser, HTTP, EC/RSA PKCS, ECH/HPKE |
 | ArmorTLS Crypto | `crypto/`, `crypto_root.zig` | TLS 1.3 & 1.2 client/server state machines, AEAD, P-256, X25519MLKEM768, X-Wing, OCSP/SCT/CRL |
 | Core Primitives | `core/` (`flags.zig`, `match.zig`, `rfc1459.zig`, `cidr.zig`, `timers.zig`, `logging.zig`, `misc.zig`) | Global/bot/channel flag bitmasks, wildcard/CIDR/cron matching, IRC casemap, timers, multi-log writer |
-| Networking & I/O | `net/` (`socket.zig`, `reactor.zig`, `tls_stream.zig`, `dns.zig`) | Non-blocking TCP listeners/clients, `epoll` reactor, TLS stream adapter, async UDP/TCP/DoT resolver |
+| Networking & I/O | `net/` (`socket.zig`, `reactor.zig`, `worker_pool.zig`, `tls_stream.zig`, `dns.zig`) | Non-blocking TCP listeners/clients, `io_uring`/`epoll`/`kqueue` reactor, multithreaded worker pool, ArmorTLS stream w/ pre-handshake cipher & `ssl-verify-*` bitmask policies, async UDP/TCP/DoT resolver |
 | Storage | `store/` (`backend.zig`, `userdb.zig`, `channels.zig`, `bans.zig`, `ignores.zig`) | Crash-safe CRC32 WAL KV store (`wal_kv`) and atomic `#4v:` flat-file store (`flat_file`) |
 | Configuration | `config/` (`config.zig`, `conf2toml.zig`) | Native TOML loader, legacy `.conf` parser/converter, default synthesis, validation |
 | Scripting Engine | `script/` (`tcl.zig`, `tcl_compat.zig`, `tcl_egg.zig`, `egg_api.zig`, `binds.zig`, `python.zig`) | Pure-Zig Tcl 9.1 interpreter w/ auto-detected Tcl 8.x compat, unified 275-command `BotState`, 69 bind tables, optional CPython 3.14 bridge |
@@ -23,9 +23,9 @@ Zigdrop (`zig/src/`) implements the complete Eggdrop runtime as a cohesive Zig c
 
 ## Runtime Loop (`runtime.zig`)
 
-`ZigdropRuntime.tick(now_ms)` drives the single-threaded reactor:
-1. Polls non-blocking IRC, DCC listener/client, botnet, and WebUI sockets via `net.reactor.Reactor`.
-2. Advances TLS handshakes cleanly through ArmorTLS.
+`ZigdropRuntime.tick(now_ms)` / `tickWithTimeout(now_ms, poll_timeout_ms)` drives the reactor + multithreaded worker loop:
+1. Polls non-blocking IRC, DCC listener/client, botnet, and WebUI sockets via `net.reactor.Reactor` and immediately drains `WorkerPool` background completions (async DNS resolutions, atomic state writes, uptime beacons).
+2. Advances TLS handshakes cleanly through ArmorTLS and drives live DCC `SEND`/`GET`/`RESUME`/`ACCEPT` file transfers.
 3. Dispatches parsed IRC lines into bind tables (`raw`, `pub`, `pubm`, `msg`, `msgm`, `join`, `part`, `kick`, `mode`, `ctcp`, `ctcr`, `evnt`) and evaluates Tcl/Python callbacks.
 4. Flushes `queue` lines (`now` -> `server` -> `help` -> `mode`) honoring rate/burst throttles.
 5. Fires `core.timers` (`utimer`/`timer`), `mod.registry.HookBus` periodic hooks (`secondly`, `minutely`, `five_minutely`, `hourly`, `daily`), and WebUI WebSocket broadcasts.

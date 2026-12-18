@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const core = @import("../core/root.zig");
+const net = @import("../net/root.zig");
 const script = @import("../script/root.zig");
 const dcc = @import("../dcc/root.zig");
 const compat = @import("compat.zig");
@@ -159,6 +160,7 @@ pub const ModuleManager = struct {
     allocator: std.mem.Allocator,
     bot: *script.egg_api.BotState,
     dcc_mgr: ?*dcc.dcc.DccManager = null,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
     hooks: HookBus,
 
     builtins: std.ArrayList(BuiltinFactory) = .empty,

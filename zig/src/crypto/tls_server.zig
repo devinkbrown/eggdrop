@@ -303,6 +303,8 @@ pub const Config = struct {
     /// this guard (a replayed PSK binder still resumes via 1-RTT). The caller
     /// owns it. When null, the process-wide binder ring records the same way.
     replay_guard: ?*tls_resumption.ReplayGuard = null,
+    /// Pre-handshake cipher suite bitmask (`0b001`=AES-128-GCM, `0b010`=AES-256-GCM, `0b100`=ChaCha20-Poly1305).
+    allowed_cipher_mask: u8 = 0b111,
     /// RFC 8446 §8.2–8.3 0-RTT freshness-window tolerance, in milliseconds. On a
     /// 0-RTT attempt the server un-obfuscates the client's `obfuscated_ticket_age`
     /// with the ticket's sealed `ticket_age_add` and compares it against its own
@@ -2360,7 +2362,7 @@ pub const Server = struct {
         // received with any other value in this field, the server MUST abort the
         // handshake with an "illegal_parameter" alert."
         if (comp.len != 1 or comp[0] != 0) return error.IllegalParameter;
-        const full_suite = pickSuite(suites_block) orelse return error.UnsupportedCipherSuite;
+        const full_suite = pickSuiteWithMask(suites_block, !compiled_aes_accelerated, self.config.allowed_cipher_mask) orelse return error.UnsupportedCipherSuite;
 
         var offered_tls13 = false;
         var offered_key_share = false; // §9.2 key_share/supported_groups pairing
@@ -4222,10 +4224,14 @@ const compiled_aes_accelerated = std.crypto.core.aes.has_hardware_support and
     !(builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_c and builtin.os.tag.isDarwin());
 
 fn pickSuite(block: []const u8) ?CipherSuite {
-    return pickSuiteWithPolicy(block, !compiled_aes_accelerated);
+    return pickSuiteWithMask(block, !compiled_aes_accelerated, 0b111);
 }
 
 fn pickSuiteWithPolicy(block: []const u8, prefer_chacha: bool) ?CipherSuite {
+    return pickSuiteWithMask(block, prefer_chacha, 0b111);
+}
+
+fn pickSuiteWithMask(block: []const u8, prefer_chacha: bool, mask: u8) ?CipherSuite {
     if (block.len % 2 != 0) return null;
     var has_aes128 = false;
     var has_aes256 = false;
@@ -4233,9 +4239,9 @@ fn pickSuiteWithPolicy(block: []const u8, prefer_chacha: bool) ?CipherSuite {
     var i: usize = 0;
     while (i + 1 < block.len) : (i += 2) {
         const v = std.mem.readInt(u16, block[i..][0..2], .big);
-        if (v == @backingInt(CipherSuite.tls_aes_128_gcm_sha256)) has_aes128 = true;
-        if (v == @backingInt(CipherSuite.tls_aes_256_gcm_sha384)) has_aes256 = true;
-        if (v == @backingInt(CipherSuite.tls_chacha20_poly1305_sha256)) has_chacha = true;
+        if (v == @backingInt(CipherSuite.tls_aes_128_gcm_sha256) and (mask & 0b001) != 0) has_aes128 = true;
+        if (v == @backingInt(CipherSuite.tls_aes_256_gcm_sha384) and (mask & 0b010) != 0) has_aes256 = true;
+        if (v == @backingInt(CipherSuite.tls_chacha20_poly1305_sha256) and (mask & 0b100) != 0) has_chacha = true;
     }
     if (prefer_chacha and has_chacha) return .tls_chacha20_poly1305_sha256;
     if (has_aes128) return .tls_aes_128_gcm_sha256;

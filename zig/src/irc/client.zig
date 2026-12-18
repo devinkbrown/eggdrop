@@ -32,6 +32,7 @@ const queue_mod = @import("queue.zig");
 
 pub const ConnState = enum {
     disconnected,
+    resolving_dns,
     connecting,
     tls_handshake,
     cap_negotiating,
@@ -276,6 +277,12 @@ pub const IrcClient = struct {
     conn_state: ConnState = .disconnected,
     fd: std.posix.fd_t = -1,
     reactor: ?*net.reactor.Reactor = null,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
+    dns_req_id: u64 = 0,
+    pending_dns_host: []u8,
+    pending_dns_port: u16 = 0,
+    pending_dns_tls: bool = false,
+    pending_dns_pass: []u8,
     tls: ?net.tls_stream.TlsStream = null,
     line_buf: net.socket.LineBuffer,
     write_q: net.socket.WriteQueue,
@@ -317,6 +324,8 @@ pub const IrcClient = struct {
             .sasl = if (opts.sasl) |sc| sasl_mod.SaslClient.init(allocator, sc) else null,
             .active_host = try allocator.dupe(u8, ""),
             .active_pass = try allocator.dupe(u8, ""),
+            .pending_dns_host = try allocator.dupe(u8, ""),
+            .pending_dns_pass = try allocator.dupe(u8, ""),
             .twitch_mode = is_twitch,
             .line_buf = net.socket.LineBuffer.init(allocator, 8192),
             .write_q = net.socket.WriteQueue.init(allocator, 65536),
@@ -425,6 +434,8 @@ pub const IrcClient = struct {
 
         self.allocator.free(self.active_host);
         self.allocator.free(self.active_pass);
+        self.allocator.free(self.pending_dns_host);
+        self.allocator.free(self.pending_dns_pass);
         if (self.sasl) |*sc| sc.deinit();
         self.isupport.deinit();
         self.queue.deinit();
@@ -558,6 +569,7 @@ pub const IrcClient = struct {
             self.tls = null;
         }
         self.reactor = null;
+        self.dns_req_id +%= 1;
         self.conn_state = .disconnected;
         self.registered = false;
         self.cap_ls_done = false;
@@ -627,25 +639,81 @@ pub const IrcClient = struct {
         }
     }
 
+    fn onIrcDnsResolved(raw: ?*anyopaque, req_id: u64, _: []const u8, addr_opt: ?core.cidr.IpAddr) void {
+        const self: *IrcClient = @ptrCast(@alignCast(raw.?));
+        if (req_id != self.dns_req_id or self.conn_state != .resolving_dns) return;
+        const r = self.reactor;
+        if (addr_opt) |ip| {
+            const h = self.allocator.dupe(u8, self.pending_dns_host) catch return;
+            defer self.allocator.free(h);
+            const p = self.allocator.dupe(u8, self.pending_dns_pass) catch return;
+            defer self.allocator.free(p);
+            const port = self.pending_dns_port;
+            const use_tls = self.pending_dns_tls;
+            self.connectDirect(ip, h, port, use_tls, p, r) catch {
+                self.conn_state = .disconnected;
+                const now_ms = platform.realtimeMillis();
+                self.reconnect_after_ms = now_ms + @as(i64, @max(self.bot.config.irc.server_cycle_wait, 5)) * 1000;
+            };
+        } else {
+            self.conn_state = .disconnected;
+            const now_ms = platform.realtimeMillis();
+            self.reconnect_after_ms = now_ms + @as(i64, @max(self.bot.config.irc.server_cycle_wait, 5)) * 1000;
+        }
+    }
+
+    fn startConnectHost(
+        self: *IrcClient,
+        host: []const u8,
+        port: u16,
+        use_tls: bool,
+        password: []const u8,
+        reactor_opt: ?*net.reactor.Reactor,
+    ) !void {
+        if (self.worker_pool) |wp| {
+            self.closeSocket();
+            const hdup = try self.allocator.dupe(u8, host);
+            self.allocator.free(self.pending_dns_host);
+            self.pending_dns_host = hdup;
+            const pdup = try self.allocator.dupe(u8, password);
+            self.allocator.free(self.pending_dns_pass);
+            self.pending_dns_pass = pdup;
+            self.pending_dns_port = port;
+            self.pending_dns_tls = use_tls;
+            self.reactor = reactor_opt;
+            self.dns_req_id +%= 1;
+            const req_id = self.dns_req_id;
+            self.conn_state = .resolving_dns;
+            _ = wp.resolveHostAsync(host, self.bot.config.network.prefer_ipv6, req_id, onIrcDnsResolved, self) catch {
+                self.conn_state = .disconnected;
+                return error.HostNotResolved;
+            };
+            return;
+        }
+        const ip = try net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6);
+        try self.connectDirect(ip, host, port, use_tls, password, reactor_opt);
+    }
+
     pub fn connectNextServer(self: *IrcClient, reactor_opt: ?*net.reactor.Reactor) !void {
         if (self.servers.items.len == 0) return error.NoServersConfigured;
         if (self.server_idx >= self.servers.items.len) self.server_idx = 0;
         const srv = self.servers.items[self.server_idx];
         self.server_idx = (self.server_idx + 1) % self.servers.items.len;
 
-        const ip = try net.dns.resolveHostSync(self.allocator, srv.host, self.bot.config.network.prefer_ipv6);
-        try self.connectDirect(ip, srv.host, srv.port, srv.use_tls, srv.password, reactor_opt);
+        try self.startConnectHost(srv.host, srv.port, srv.use_tls, srv.password, reactor_opt);
     }
 
     pub fn jump(self: *IrcClient, host: []const u8, port: u16, pass: []const u8) !void {
         const prev_reactor = self.reactor;
         self.closeSocket();
         if (host.len > 0) {
-            if (net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6) catch null) |ip| {
-                const p = if (port > 0) port else self.bot.config.network.default_port;
-                try self.connectDirect(ip, host, p, self.is_tls, pass, prev_reactor);
-                return;
-            }
+            const p = if (port > 0) port else self.bot.config.network.default_port;
+            self.startConnectHost(host, p, self.is_tls, pass, prev_reactor) catch {
+                if (self.servers.items.len > 0) {
+                    try self.connectNextServer(prev_reactor);
+                }
+            };
+            return;
         }
         if (self.servers.items.len > 0) {
             try self.connectNextServer(prev_reactor);
@@ -657,6 +725,7 @@ pub const IrcClient = struct {
             const ctx = self.opts.tls_ctx orelse return error.MissingTlsContext;
             self.tls = try net.tls_stream.TlsStream.initClient(self.allocator, ctx, .{
                 .server_name = self.active_host,
+                .verify_flags = @truncate(self.bot.config.ssl.verify_server),
                 .expected_certfp_sha256 = self.opts.expected_certfp_sha256,
             });
             self.conn_state = .tls_handshake;
@@ -2526,6 +2595,29 @@ pub const IrcClient = struct {
                             }
                         } else |_| {}
                     }
+                }
+            } else if (std.ascii.eqlIgnoreCase(kw, "DCC") and
+                (std.ascii.startsWithIgnoreCase(cargs, "SEND ") or
+                    std.ascii.startsWithIgnoreCase(cargs, "RESUME ") or
+                    std.ascii.startsWithIgnoreCase(cargs, "ACCEPT ")))
+            {
+                if (self.bot.hooks.dcc_call_fn) |df| {
+                    const dcc_args = [_]script.egg_api.EggValue{
+                        .{ .string = @constCast(pref.nick) },
+                        .{ .string = @constCast(pref.raw) },
+                        .{ .string = @constCast(hand) },
+                        .{ .string = @constCast(kw) },
+                        .{ .string = @constCast(cargs) },
+                    };
+                    if (df(self.bot.hooks.dcc_ctx orelse self.bot.hooks.ctx, self.allocator, "ctcp_dcc", &dcc_args)) |val_const| {
+                        var val = val_const;
+                        defer val.deinit(self.allocator);
+                        const reply = try val.toStringAlloc(self.allocator);
+                        defer self.allocator.free(reply);
+                        if (reply.len > 0) {
+                            try self.sendFmt(.help, "PRIVMSG {s} :\x01{s}\x01", .{ pref.nick, reply });
+                        }
+                    } else |_| {}
                 }
             }
             return;

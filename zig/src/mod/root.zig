@@ -445,3 +445,156 @@ test "C-ABI compat compiles and loads custom_compat_example.so (tcl_ints, tcl_st
     try std.testing.expect(!mod_mgr.isLoaded("custom_compat_example"));
     try std.testing.expect(bot.getVar("cmod-counter") == null);
 }
+
+test "Live loopback DCC SEND -> DCC RESUME -> DCC ACCEPT transfer completes byte-for-byte with nat-ip and binds" {
+    const a = std.testing.allocator;
+
+    // Sender & Receiver setup
+    var cfg_s = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg_s.deinit();
+    cfg_s.allocator.free(cfg_s.network.nat_ip);
+    cfg_s.network.nat_ip = try cfg_s.allocator.dupe(u8, "203.0.113.5");
+    var u_s = store.userdb.UserDb.init(a);
+    defer u_s.deinit();
+    var c_s = store.channels.ChannelDb.init(a);
+    defer c_s.deinit();
+    var t_s = core.timers.TimerManager.init(a);
+    defer t_s.deinit();
+    var l_s = core.logging.Logger.init(a);
+    defer l_s.deinit();
+    var b_s = try script.binds.BindRegistry.initDefaults(a);
+    defer b_s.deinit();
+    var tr_s = net.socket.TrafficStats{};
+    var bot_s = try script.egg_api.BotState.init(a, &cfg_s, &u_s, &c_s, &t_s, &l_s, &b_s, &tr_s);
+    defer bot_s.deinit();
+    const eng_s = try script.tcl_egg.TclEngine.init(a, &bot_s);
+    defer eng_s.deinit();
+    var dm_s = dcc.dcc.DccManager.init(a, &bot_s, null);
+    defer dm_s.deinit();
+    dm_s.installDccHook();
+    var mm_s = registry.ModuleManager.init(a, &bot_s, &dm_s);
+    defer mm_s.deinit();
+    try registerAllBuiltins(&mm_s);
+    try mm_s.loadModule("transfer");
+
+    var cfg_r = try config_mod.config.EggConfig.initDefault(a);
+    defer cfg_r.deinit();
+    cfg_r.security.dcc_sanitycheck = true;
+    var u_r = store.userdb.UserDb.init(a);
+    defer u_r.deinit();
+    var c_r = store.channels.ChannelDb.init(a);
+    defer c_r.deinit();
+    var t_r = core.timers.TimerManager.init(a);
+    defer t_r.deinit();
+    var l_r = core.logging.Logger.init(a);
+    defer l_r.deinit();
+    var b_r = try script.binds.BindRegistry.initDefaults(a);
+    defer b_r.deinit();
+    var tr_r = net.socket.TrafficStats{};
+    var bot_r = try script.egg_api.BotState.init(a, &cfg_r, &u_r, &c_r, &t_r, &l_r, &b_r, &tr_r);
+    defer bot_r.deinit();
+    const eng_r = try script.tcl_egg.TclEngine.init(a, &bot_r);
+    defer eng_r.deinit();
+    var dm_r = dcc.dcc.DccManager.init(a, &bot_r, null);
+    defer dm_r.deinit();
+    dm_r.installDccHook();
+    var mm_r = registry.ModuleManager.init(a, &bot_r, &dm_r);
+    defer mm_r.deinit();
+    try registerAllBuiltins(&mm_r);
+    try mm_r.loadModule("transfer");
+
+    // Source 16 KiB file + partial 4 KiB destination file in incoming-path
+    const src_path = ".zig-cache/dcc_xfer_src.bin";
+    const inc_dir = ".zig-cache/dcc_xfer_inc";
+    const dst_path = ".zig-cache/dcc_xfer_inc/dcc_xfer_src.bin";
+    _ = std.posix.system.mkdirat(std.posix.AT.FDCWD, inc_dir, 0o755);
+    defer {
+        store.backend.deleteFileIfExists(a, src_path);
+        store.backend.deleteFileIfExists(a, dst_path);
+    }
+
+    var payload: [16384]u8 = undefined;
+    for (&payload, 0..) |*byte, idx| byte.* = @truncate((idx * 37) ^ 0x5A);
+    try store.backend.atomicWriteFile(a, src_path, &payload, 0o644);
+    try store.backend.atomicWriteFile(a, dst_path, payload[0..4096], 0o644);
+    try bot_r.setVar("incoming-path", inc_dir);
+
+    // Track sent/rcvd binds
+    const rs1 = try eng_s.eval("set xfer_sent 0; bind sent - * on_sent; proc on_sent {nick file} { global xfer_sent; incr xfer_sent }");
+    defer a.free(rs1);
+    const rr1 = try eng_r.eval("set xfer_rcvd 0; bind rcvd - * on_rcvd; proc on_rcvd {nick file} { global xfer_rcvd; incr xfer_rcvd }");
+    defer a.free(rr1);
+
+    // 1. Trigger dccsend -> check nat-ip 203.0.113.5 (3405803781) is advertised
+    const sres = try eng_s.eval("dccsend .zig-cache/dcc_xfer_src.bin ReceiverBot");
+    defer a.free(sres);
+    try std.testing.expectEqualStrings("0", sres);
+    try std.testing.expectEqual(@as(usize, 1), bot_s.help_queue.items.len);
+    const offer_line = bot_s.help_queue.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, offer_line, "PRIVMSG ReceiverBot :\x01DCC SEND dcc_xfer_src.bin 3405803781 ") != null);
+    try std.testing.expect(dm_s.entries.items.len == 1 and dm_s.entries.items[0].xfer_listening);
+    const listen_port = dm_s.entries.items[0].port;
+
+    // 2. Receiver processes DCC SEND using loopback 127.0.0.1 (2130706433) and requests RESUME at 4096
+    const local_offer = try std.fmt.allocPrint(a, "SEND dcc_xfer_src.bin 2130706433 {d} 16384", .{listen_port});
+    defer a.free(local_offer);
+    const EV = script.egg_api.EggValue;
+    var r_args = [_]EV{
+        .{ .string = @constCast("SenderBot") },
+        .{ .string = @constCast("s!u@h") },
+        .{ .string = @constCast("*") },
+        .{ .string = @constCast("DCC") },
+        .{ .string = local_offer },
+    };
+    var resume_val = try dm_r.bot.hooks.dcc_call_fn.?(dm_r.bot.hooks.dcc_ctx, a, "ctcp_dcc", &r_args);
+    defer resume_val.deinit(a);
+    const expected_resume = try std.fmt.allocPrint(a, "DCC RESUME dcc_xfer_src.bin {d} 4096", .{listen_port});
+    defer a.free(expected_resume);
+    try std.testing.expectEqualStrings(expected_resume, resume_val.string);
+
+    // 3. Sender processes DCC RESUME -> returns DCC ACCEPT
+    const resume_cargs = resume_val.string[4..]; // strip "DCC "
+    var s_args = [_]EV{
+        .{ .string = @constCast("ReceiverBot") },
+        .{ .string = @constCast("r!u@h") },
+        .{ .string = @constCast("*") },
+        .{ .string = @constCast("DCC") },
+        .{ .string = @constCast(resume_cargs) },
+    };
+    var accept_val = try dm_s.bot.hooks.dcc_call_fn.?(dm_s.bot.hooks.dcc_ctx, a, "ctcp_dcc", &s_args);
+    defer accept_val.deinit(a);
+    const expected_accept = try std.fmt.allocPrint(a, "DCC ACCEPT dcc_xfer_src.bin {d} 4096", .{listen_port});
+    defer a.free(expected_accept);
+    try std.testing.expectEqualStrings(expected_accept, accept_val.string);
+
+    // 4. Receiver processes DCC ACCEPT -> opens connection to sender listener
+    const accept_cargs = accept_val.string[4..];
+    var a_args = [_]EV{
+        .{ .string = @constCast("SenderBot") },
+        .{ .string = @constCast("s!u@h") },
+        .{ .string = @constCast("*") },
+        .{ .string = @constCast("DCC") },
+        .{ .string = @constCast(accept_cargs) },
+    };
+    var empty_val = try dm_r.bot.hooks.dcc_call_fn.?(dm_r.bot.hooks.dcc_ctx, a, "ctcp_dcc", &a_args);
+    defer empty_val.deinit(a);
+
+    // 5. Drive both managers + transfer steps until both finish
+    for (0..200) |_| {
+        try dm_s.step(null, bot_s.nowSeconds() * 1000);
+        try dm_r.step(null, bot_r.nowSeconds() * 1000);
+        utility_mods.stepTransfers(&mm_s);
+        utility_mods.stepTransfers(&mm_r);
+        if (dm_s.entries.items.len == 0 and dm_r.entries.items.len == 0) break;
+        net.socket.sleepMs(2);
+    }
+    try std.testing.expectEqual(@as(usize, 0), dm_s.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), dm_r.entries.items.len);
+
+    // 6. Verify full 16 KiB destination matches source byte-for-byte & binds fired
+    const got_bytes = try store.backend.readFileAlloc(a, dst_path, 65536);
+    defer a.free(got_bytes);
+    try std.testing.expectEqualSlices(u8, &payload, got_bytes);
+    try std.testing.expectEqualStrings("1", eng_s.interp.getVar("xfer_sent").?);
+    try std.testing.expectEqualStrings("1", eng_r.interp.getVar("xfer_rcvd").?);
+}
