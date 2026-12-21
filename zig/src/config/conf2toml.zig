@@ -82,6 +82,7 @@ const VAR_MAP = [_]VarMapping{
     .{ .conf_name = "vhost4", .section = "network", .toml_key = "vhost4" },
     .{ .conf_name = "vhost6", .section = "network", .toml_key = "vhost6" },
     .{ .conf_name = "nat-ip", .section = "network", .toml_key = "nat_ip" },
+    .{ .conf_name = "firewall", .section = "network", .toml_key = "firewall" },
     .{ .conf_name = "prefer-ipv6", .section = "network", .toml_key = "prefer_ipv6" },
     .{ .conf_name = "default-port", .section = "network", .toml_key = "default_port" },
     .{ .conf_name = "connect-timeout", .section = "network", .toml_key = "connect_timeout" },

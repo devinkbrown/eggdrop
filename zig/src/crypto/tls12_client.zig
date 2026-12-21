@@ -684,6 +684,17 @@ pub const Client = struct {
         self.skip_cert_verify_for_test = true;
     }
 
+    /// Production client certificate attachment (`ECDSA P-256` or `RSA`).
+    pub fn setClientCertEcdsaP256(self: *Client, der: []const u8, key_pair: ecdsa_p256.KeyPair) void {
+        self.client_cert_der = der;
+        self.client_key = .{ .ecdsa_p256 = key_pair };
+    }
+
+    pub fn setClientCertRsa(self: *Client, der: []const u8, key: rsa_sign.PrivateKey) void {
+        self.client_cert_der = der;
+        self.client_key = .{ .rsa = key };
+    }
+
     /// Test-only: present an ECDSA P-256 client certificate in response to the
     /// server's CertificateRequest. `der` and `key_pair` are borrowed.
     pub fn setClientCertEcdsaP256ForTest(self: *Client, der: []const u8, key_pair: ecdsa_p256.KeyPair) void {

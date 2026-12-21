@@ -105,6 +105,10 @@ pub const BotLink = struct {
     tls_pending: bool = false,
     tls_bind_fired: bool = false,
     is_outgoing: bool = false,
+    proxy_pending: bool = false,
+    proxy_kind: net.socket.ProxyKind = .socks5,
+    proxy_dest_ip: ?core.cidr.IpAddr = null,
+    proxy_dest_port: u16 = 0,
     state: LinkState = .handshake,
 
     bot_nick: []u8,
@@ -248,8 +252,16 @@ pub const BotnetEngine = struct {
         const u = self.bot.users.getByHandle(peer_nick) orelse return error.UnknownBot;
         if (!u.isBot()) return error.NotABot;
 
-        const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
-        const conn = try net.socket.connectNonBlocking(ip, port, local_ip);
+        const proxy_spec = net.socket.parseFirewallSpec(self.bot.config.network.firewall);
+        const tcp_ip = if (proxy_spec) |ps|
+            ((if (self.worker_pool) |wp| wp.lookupCachedOrLiteral(ps.host) else null) orelse
+                try net.dns.resolveHostSync(self.allocator, ps.host, self.bot.config.network.prefer_ipv6))
+        else
+            ip;
+        const tcp_port = if (proxy_spec) |ps| ps.port else port;
+
+        const local_ip = net.socket.selectLocalBind(tcp_ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
+        const conn = try net.socket.connectNonBlocking(tcp_ip, tcp_port, local_ip);
         errdefer net.socket.closeFd(conn.fd);
 
         const link = try self.allocator.create(BotLink);
@@ -260,6 +272,17 @@ pub const BotnetEngine = struct {
         link.state = if (conn.connected) .handshake else .connecting;
         const ts_now = @import("../substrate/platform.zig").realtimeMillis();
         if (link.state == .connecting) link.connect_started_ms = ts_now else link.handshake_started_ms = ts_now;
+        if (proxy_spec) |ps| {
+            link.proxy_kind = ps.kind;
+            link.proxy_dest_ip = ip;
+            link.proxy_dest_port = port;
+            link.proxy_pending = !conn.connected;
+            if (conn.connected) {
+                var dbuf: [64]u8 = undefined;
+                const dstr = ip.format(&dbuf) catch "0.0.0.0";
+                try net.socket.negotiateProxySync(link.fd, ps.kind, dstr, ip, port, 5000);
+            }
+        }
 
         if (use_tls) {
             const ctx = self.tls_ctx orelse return error.MissingTlsContext;
@@ -1097,6 +1120,17 @@ pub const BotnetEngine = struct {
                     (pfd[0].revents & (std.posix.POLL.OUT | std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0;
                 if (ready) {
                     if (net.socket.checkConnectComplete(link.fd)) |_| {
+                        if (link.proxy_pending) {
+                            link.proxy_pending = false;
+                            if (link.proxy_dest_ip) |dip| {
+                                var dbuf: [64]u8 = undefined;
+                                const dstr = dip.format(&dbuf) catch "0.0.0.0";
+                                net.socket.negotiateProxySync(link.fd, link.proxy_kind, dstr, dip, link.proxy_dest_port, 5000) catch {
+                                    link.state = .closing;
+                                    continue;
+                                };
+                            }
+                        }
                         link.state = .handshake;
                         link.handshake_started_ms = now_ms;
                         if (self.bot.users.getByHandle(link.expected_nick)) |u| {

@@ -283,6 +283,9 @@ pub const IrcClient = struct {
     pending_dns_port: u16 = 0,
     pending_dns_tls: bool = false,
     pending_dns_pass: []u8,
+    proxy_active: bool = false,
+    proxy_kind: net.socket.ProxyKind = .socks5,
+    proxy_tcp_port: u16 = 0,
     tls: ?net.tls_stream.TlsStream = null,
     line_buf: net.socket.LineBuffer,
     write_q: net.socket.WriteQueue,
@@ -587,6 +590,20 @@ pub const IrcClient = struct {
         password: []const u8,
         reactor_opt: ?*net.reactor.Reactor,
     ) !void {
+        return self.connectDirectWithProxy(ip, port, host_label, port, use_tls, password, null, reactor_opt);
+    }
+
+    fn connectDirectWithProxy(
+        self: *IrcClient,
+        tcp_ip: core.cidr.IpAddr,
+        tcp_port: u16,
+        host_label: []const u8,
+        dest_port: u16,
+        use_tls: bool,
+        password: []const u8,
+        proxy_kind_opt: ?net.socket.ProxyKind,
+        reactor_opt: ?*net.reactor.Reactor,
+    ) !void {
         self.closeSocket();
 
         const host_dup = try self.allocator.dupe(u8, host_label);
@@ -595,8 +612,16 @@ pub const IrcClient = struct {
         const pass_dup = try self.allocator.dupe(u8, password);
         self.allocator.free(self.active_pass);
         self.active_pass = pass_dup;
-        self.active_port = port;
+        self.active_port = dest_port;
         self.is_tls = use_tls;
+        if (proxy_kind_opt) |pk| {
+            self.proxy_active = true;
+            self.proxy_kind = pk;
+            self.proxy_tcp_port = tcp_port;
+        } else {
+            self.proxy_active = false;
+            self.proxy_tcp_port = 0;
+        }
 
         self.try_alt_nick = false;
         self.nick_attempt = 0;
@@ -614,9 +639,9 @@ pub const IrcClient = struct {
         for (self.enabled_caps.items) |c| self.allocator.free(c);
         self.enabled_caps.clearRetainingCapacity();
 
-        const local_ip = net.socket.selectLocalBind(ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
+        const local_ip = net.socket.selectLocalBind(tcp_ip, self.bot.config.network.vhost4, self.bot.config.network.vhost6);
 
-        const conn = try net.socket.connectNonBlocking(ip, port, local_ip);
+        const conn = try net.socket.connectNonBlocking(tcp_ip, tcp_port, local_ip);
         self.fd = conn.fd;
         errdefer {
             net.socket.closeFd(self.fd);
@@ -650,7 +675,9 @@ pub const IrcClient = struct {
             defer self.allocator.free(p);
             const port = self.pending_dns_port;
             const use_tls = self.pending_dns_tls;
-            self.connectDirect(ip, h, port, use_tls, p, r) catch {
+            const pkind: ?net.socket.ProxyKind = if (self.proxy_active) self.proxy_kind else null;
+            const tcp_port = if (self.proxy_active) self.proxy_tcp_port else port;
+            self.connectDirectWithProxy(ip, tcp_port, h, port, use_tls, p, pkind, r) catch {
                 self.conn_state = .disconnected;
                 const now_ms = platform.realtimeMillis();
                 self.reconnect_after_ms = now_ms + @as(i64, @max(self.bot.config.irc.server_cycle_wait, 5)) * 1000;
@@ -670,6 +697,9 @@ pub const IrcClient = struct {
         password: []const u8,
         reactor_opt: ?*net.reactor.Reactor,
     ) !void {
+        const proxy_spec = net.socket.parseFirewallSpec(self.bot.config.network.firewall);
+        const resolve_target = if (proxy_spec) |ps| ps.host else host;
+
         if (self.worker_pool) |wp| {
             self.closeSocket();
             const hdup = try self.allocator.dupe(u8, host);
@@ -680,18 +710,30 @@ pub const IrcClient = struct {
             self.pending_dns_pass = pdup;
             self.pending_dns_port = port;
             self.pending_dns_tls = use_tls;
+            if (proxy_spec) |ps| {
+                self.proxy_active = true;
+                self.proxy_kind = ps.kind;
+                self.proxy_tcp_port = ps.port;
+            } else {
+                self.proxy_active = false;
+                self.proxy_tcp_port = 0;
+            }
             self.reactor = reactor_opt;
             self.dns_req_id +%= 1;
             const req_id = self.dns_req_id;
             self.conn_state = .resolving_dns;
-            _ = wp.resolveHostAsync(host, self.bot.config.network.prefer_ipv6, req_id, onIrcDnsResolved, self) catch {
+            _ = wp.resolveHostAsync(resolve_target, self.bot.config.network.prefer_ipv6, req_id, onIrcDnsResolved, self) catch {
                 self.conn_state = .disconnected;
                 return error.HostNotResolved;
             };
             return;
         }
-        const ip = try net.dns.resolveHostSync(self.allocator, host, self.bot.config.network.prefer_ipv6);
-        try self.connectDirect(ip, host, port, use_tls, password, reactor_opt);
+        const ip = try net.dns.resolveHostSync(self.allocator, resolve_target, self.bot.config.network.prefer_ipv6);
+        if (proxy_spec) |ps| {
+            try self.connectDirectWithProxy(ip, ps.port, host, port, use_tls, password, ps.kind, reactor_opt);
+        } else {
+            try self.connectDirect(ip, host, port, use_tls, password, reactor_opt);
+        }
     }
 
     pub fn connectNextServer(self: *IrcClient, reactor_opt: ?*net.reactor.Reactor) !void {
@@ -721,6 +763,10 @@ pub const IrcClient = struct {
     }
 
     fn onTcpConnected(self: *IrcClient) !void {
+        if (self.proxy_active) {
+            self.proxy_active = false;
+            try net.socket.negotiateProxySync(self.fd, self.proxy_kind, self.active_host, null, self.active_port, 5000);
+        }
         if (self.is_tls) {
             const ctx = self.opts.tls_ctx orelse return error.MissingTlsContext;
             self.tls = try net.tls_stream.TlsStream.initClient(self.allocator, ctx, .{

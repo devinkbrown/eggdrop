@@ -14,6 +14,7 @@ const tls12_server = @import("../crypto/tls12_server.zig");
 const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
 const rsa_sign = @import("../crypto/rsa_sign.zig");
 const x509 = @import("../crypto/x509.zig");
+const x509_verify = @import("../crypto/x509_verify.zig");
 const pem = @import("../proto/pem.zig");
 const ed25519_pkcs8 = @import("../proto/ed25519_pkcs8.zig");
 const ec_pkcs = @import("../proto/ec_pkcs.zig");
@@ -521,13 +522,48 @@ pub const ClientConnectOptions = struct {
     now_unix_seconds: ?i64 = null,
     alpn_protocols: []const []const u8 = &.{},
     grease: bool = false,
+    present_client_cert: bool = true,
 };
 
 pub const ServerAcceptOptions = struct {
     force_version: ?ProtocolVersion = null,
     request_client_cert: bool = false,
     verify_flags: ?u8 = null,
+    now_unix_seconds: ?i64 = null,
 };
+
+fn verifyClientCertDer(
+    leaf_der: []const u8,
+    anchors: []const []const u8,
+    vflags: u8,
+    max_depth: u8,
+    now_s: i64,
+) !void {
+    const leaf = try x509.parse(leaf_der);
+    if ((vflags & SSL_VERIFY_ALLOW_NOT_YET_VALID) == 0 and now_s < leaf.not_before.epoch_seconds) {
+        return error.NotYetValid;
+    }
+    if ((vflags & SSL_VERIFY_ALLOW_EXPIRED) == 0 and now_s > leaf.not_after.epoch_seconds) {
+        return error.Expired;
+    }
+    const eff_now: ?i64 = if ((vflags & (SSL_VERIFY_ALLOW_EXPIRED | SSL_VERIFY_ALLOW_NOT_YET_VALID)) != 0) null else now_s;
+    const allow_ss = (vflags & SSL_VERIFY_ALLOW_SELF_SIGNED) != 0;
+    if (anchors.len == 0) {
+        if (allow_ss) {
+            _ = try x509_verify.verifySelfSignedLeaf(leaf_der);
+            return;
+        }
+        return error.UnknownCa;
+    }
+    const path = x509_verify.buildServerPath(&.{leaf_der}, anchors, null, eff_now) catch |err| {
+        if (allow_ss and err == error.UnknownCa) {
+            _ = try x509_verify.verifySelfSignedLeaf(leaf_der);
+            return;
+        }
+        return err;
+    };
+    if (path.len > @as(usize, max_depth) + 1) return error.BadCertificate;
+}
 
 pub const TlsStream = struct {
     const Engine = union(enum) {
@@ -546,6 +582,11 @@ pub const TlsStream = struct {
     certfp_checked: bool = false,
     cipher_spec: ?[]u8 = null,
     cipher_checked: bool = false,
+    server_verify_flags: u8 = 0,
+    server_verify_checked: bool = false,
+    server_trust_anchors: []const []const u8 = &.{},
+    server_max_depth: u8 = 9,
+    server_now_unix: i64 = 0,
     peer_eof: bool = false,
 
     pub fn initClient(allocator: std.mem.Allocator, ctx: *const TlsContext, opts: ClientConnectOptions) !TlsStream {
@@ -607,6 +648,13 @@ pub const TlsStream = struct {
                 });
                 errdefer c.deinit();
                 if (skip_verify) c.disableServerCertVerification();
+                if (opts.present_client_cert and ctx.cert_chain.len > 0) {
+                    if (ctx.signing_key) |sk| switch (sk) {
+                        .ecdsa_p256 => |kp| c.setClientCertEcdsaP256(ctx.cert_chain[0], kp),
+                        .rsa => |rk| c.setClientCertRsa(ctx.cert_chain[0], rk.key),
+                        .ed25519 => {},
+                    };
+                }
                 const ch = try c.start();
                 defer allocator.free(ch);
                 try stream.tx_queue.enqueue(ch);
@@ -633,6 +681,13 @@ pub const TlsStream = struct {
                 });
                 errdefer c.deinit();
                 if (skip_verify) c.disableServerCertVerification();
+                if (opts.present_client_cert and ctx.cert_chain.len > 0) {
+                    if (ctx.signing_key) |sk| switch (sk) {
+                        .ed25519 => |kp| c.setClientCertStdEd25519(ctx.cert_chain[0], kp),
+                        .ecdsa_p256 => |kp| c.setClientCertEcdsaP256(ctx.cert_chain[0], kp),
+                        .rsa => |rk| c.setClientCertRsa(ctx.cert_chain[0], rk.key),
+                    };
+                }
                 const ch = try c.start();
                 defer allocator.free(ch);
                 try stream.tx_queue.enqueue(ch);
@@ -644,10 +699,16 @@ pub const TlsStream = struct {
 
     pub fn initServer(allocator: std.mem.Allocator, ctx: *const TlsContext, opts: ServerAcceptOptions) !TlsStream {
         const ver = opts.force_version orelse ctx.protocols;
+        const vflags = opts.verify_flags orelse ctx.verify_flags;
+        const req_cert = opts.request_client_cert or ((vflags & SSL_VERIFY_ENABLE) != 0);
         var stream = TlsStream{
             .allocator = allocator,
             .engine = undefined,
             .tx_queue = socket.WriteQueue.init(allocator, 512 * 1024),
+            .server_verify_flags = vflags,
+            .server_trust_anchors = ctx.trust_anchors,
+            .server_max_depth = ctx.max_depth,
+            .server_now_unix = opts.now_unix_seconds orelse @divTrunc(platform.realtimeMillis(), 1000),
         };
         errdefer stream.tx_queue.deinit();
 
@@ -658,11 +719,11 @@ pub const TlsStream = struct {
 
         switch (ver) {
             .tls12_only => {
-                const cfg = try ctx.serverConfig12(opts.request_client_cert);
+                const cfg = try ctx.serverConfig12(req_cert);
                 stream.engine = .{ .tls12_server = try tls12_server.Server.init(allocator, cfg) };
             },
             .tls13_only, .tls12_and_tls13 => {
-                const cfg = try ctx.serverConfig13(opts.request_client_cert);
+                const cfg = try ctx.serverConfig13(req_cert);
                 stream.engine = .{ .tls13_server = try tls_server.Server.init(allocator, cfg) };
             },
         }
@@ -798,6 +859,13 @@ pub const TlsStream = struct {
                 if (self.cipher_spec) |cs| {
                     const cn = self.negotiatedCipherName() orelse return error.CipherNotAllowed;
                     if (!TlsContext.cipherAllowedBySpec(cs, cn)) return error.CipherNotAllowed;
+                }
+            }
+            if (!self.server_verify_checked) {
+                self.server_verify_checked = true;
+                if ((self.server_verify_flags & SSL_VERIFY_ENABLE) != 0) {
+                    const cder = self.peerCertDer() orelse return error.NoClientCertificate;
+                    try verifyClientCertDer(cder, self.server_trust_anchors, self.server_verify_flags, self.server_max_depth, self.server_now_unix);
                 }
             }
             if (!self.certfp_checked) {
@@ -1434,4 +1502,122 @@ test "Pre-handshake cipher negotiation and granular Eggdrop ssl-verify bitmasks"
     // Bit 1|2 rejects not-yet-valid cert (now < not_before), bit 1|2|16 allows not-yet-valid
     try std.testing.expectError(error.NotYetValid, runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_600_000_000));
     _ = try runHandshakeWithOpts(a, &srv_ctx, "", .tls13_only, "policy.test.local", SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED | SSL_VERIFY_ALLOW_NOT_YET_VALID, 1_600_000_000);
+}
+
+test "Outbound mTLS client certificate presentation and server-side client cert verification" {
+    const a = std.testing.allocator;
+    const srv_kp = try ecdsa_p256.generateDeterministic(@splat(0x55));
+    var srv_cert_buf: [1024]u8 = undefined;
+    const srv_cert_der = try x509_selfsign.buildSelfSignedEcdsaP256(&srv_cert_buf, .{
+        .common_name = "mtls-server.local",
+        .dns_names = &.{"mtls-server.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x21 },
+        .key_pair = srv_kp,
+        .is_ca = false,
+    });
+    var srv_cert_pem_buf: [2048]u8 = undefined;
+    const srv_cert_pem = try pem.encode(&srv_cert_pem_buf, "CERTIFICATE", srv_cert_der);
+    var srv_sec1: [39]u8 = undefined;
+    srv_sec1[0] = 0x30;
+    srv_sec1[1] = 37;
+    srv_sec1[2] = 0x02;
+    srv_sec1[3] = 0x01;
+    srv_sec1[4] = 0x01;
+    srv_sec1[5] = 0x04;
+    srv_sec1[6] = 32;
+    @memcpy(srv_sec1[7..39], &srv_kp.secret_key.bytes);
+    var srv_key_pem_buf: [256]u8 = undefined;
+    const srv_key_pem = try pem.encode(&srv_key_pem_buf, "EC PRIVATE KEY", &srv_sec1);
+
+    const cli_kp = try ecdsa_p256.generateDeterministic(@splat(0x66));
+    var cli_cert_buf: [1024]u8 = undefined;
+    const cli_cert_der = try x509_selfsign.buildSelfSignedEcdsaP256(&cli_cert_buf, .{
+        .common_name = "mtls-client.local",
+        .dns_names = &.{"mtls-client.local"},
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x22 },
+        .key_pair = cli_kp,
+        .is_ca = true,
+    });
+    var cli_cert_pem_buf: [2048]u8 = undefined;
+    const cli_cert_pem = try pem.encode(&cli_cert_pem_buf, "CERTIFICATE", cli_cert_der);
+    var cli_sec1: [39]u8 = undefined;
+    cli_sec1[0] = 0x30;
+    cli_sec1[1] = 37;
+    cli_sec1[2] = 0x02;
+    cli_sec1[3] = 0x01;
+    cli_sec1[4] = 0x01;
+    cli_sec1[5] = 0x04;
+    cli_sec1[6] = 32;
+    @memcpy(cli_sec1[7..39], &cli_kp.secret_key.bytes);
+    var cli_key_pem_buf: [256]u8 = undefined;
+    const cli_key_pem = try pem.encode(&cli_key_pem_buf, "EC PRIVATE KEY", &cli_sec1);
+
+    var srv_ctx = TlsContext.init(a);
+    defer srv_ctx.deinit();
+    try srv_ctx.loadCertAndKeyFromMemory(srv_cert_pem, srv_key_pem);
+
+    var cli_ctx = TlsContext.init(a);
+    defer cli_ctx.deinit();
+    try cli_ctx.loadCertAndKeyFromMemory(cli_cert_pem, cli_key_pem);
+
+    var cli_ctx_nocert = TlsContext.init(a);
+    defer cli_ctx_nocert.deinit();
+
+    const runMtls = struct {
+        fn go(alloc: std.mem.Allocator, sctx: *const TlsContext, cctx: *const TlsContext, srv_vflags: u8, now_s: i64, out_fp: *[128]u8) ![]const u8 {
+            var listener = try socket.ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+            defer listener.deinit();
+            const conn = try socket.connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, listener.port, null);
+            defer socket.closeFd(conn.fd);
+            var srv_fd: std.posix.fd_t = -1;
+            for (0..50) |_| {
+                if (try listener.accept()) |acc| {
+                    srv_fd = acc.fd;
+                    break;
+                }
+                socket.sleepMs(1);
+            }
+            defer socket.closeFd(srv_fd);
+
+            var srv_tls = try TlsStream.initServer(alloc, sctx, .{
+                .force_version = .tls13_only,
+                .request_client_cert = true,
+                .verify_flags = srv_vflags,
+                .now_unix_seconds = now_s,
+            });
+            defer srv_tls.deinit();
+            var cli_tls = try TlsStream.initClient(alloc, cctx, .{
+                .server_name = "mtls-server.local",
+                .verify_mode = .none,
+                .force_version = .tls13_only,
+                .now_unix_seconds = now_s,
+            });
+            defer cli_tls.deinit();
+
+            try driveLoopbackTls(&cli_tls, conn.fd, &srv_tls, srv_fd);
+            return srv_tls.peerCertFpSha256(out_fp) orelse "";
+        }
+    }.go;
+
+    var expected_fp_buf: [128]u8 = undefined;
+    const expected_fp = try formatCertFpColonHex(cli_cert_der, .sha256, &expected_fp_buf);
+
+    var got_fp_buf: [128]u8 = undefined;
+    // 1. Server verifies self-signed client cert under bit 1|2 and receives matching fingerprint
+    const got_fp = try runMtls(a, &srv_ctx, &cli_ctx, SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_750_000_000, &got_fp_buf);
+    try std.testing.expectEqualStrings(expected_fp, got_fp);
+
+    // 2. Server with bit 1 only (no allow-self-signed and no matching anchor) rejects untrusted client cert
+    try std.testing.expectError(error.UnknownCa, runMtls(a, &srv_ctx, &cli_ctx, SSL_VERIFY_ENABLE, 1_750_000_000, &got_fp_buf));
+
+    // 3. Server with bit 1|2 rejects expired client cert; bit 1|2|8 allows expired
+    try std.testing.expectError(error.Expired, runMtls(a, &srv_ctx, &cli_ctx, SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_950_000_000, &got_fp_buf));
+    _ = try runMtls(a, &srv_ctx, &cli_ctx, SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED | SSL_VERIFY_ALLOW_EXPIRED, 1_950_000_000, &got_fp_buf);
+
+    // 4. Server rejects client presenting no certificate when verification is enabled
+    try std.testing.expectError(error.NoClientCertificate, runMtls(a, &srv_ctx, &cli_ctx_nocert, SSL_VERIFY_ENABLE | SSL_VERIFY_ALLOW_SELF_SIGNED, 1_750_000_000, &got_fp_buf));
 }

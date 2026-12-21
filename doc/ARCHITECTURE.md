@@ -24,8 +24,8 @@ Zigdrop (`zig/src/`) implements the complete Eggdrop runtime as a cohesive Zig c
 ## Runtime Loop (`runtime.zig`)
 
 `ZigdropRuntime.tick(now_ms)` / `tickWithTimeout(now_ms, poll_timeout_ms)` drives the reactor + multithreaded worker loop:
-1. Polls non-blocking IRC, DCC listener/client, botnet, and WebUI sockets via `net.reactor.Reactor` and immediately drains `WorkerPool` background completions (async DNS resolutions, atomic state writes, uptime beacons).
-2. Advances TLS handshakes cleanly through ArmorTLS and drives live DCC `SEND`/`GET`/`RESUME`/`ACCEPT` file transfers.
+1. Polls non-blocking IRC, DCC listener/client, botnet, and WebUI sockets via `net.reactor.Reactor` and immediately drains `WorkerPool` background completions (async DNS/DoT resolutions, Tcl `dnslookup`, background flat-file atomic saves, uptime beacons).
+2. Advances ArmorTLS handshakes (outbound mTLS client certs, server client-cert & `ssl-cert-auth` verification, `firewall` SOCKS4/5/telnet proxies) and drives live DCC `SEND`/`GET`/`RESUME`/`ACCEPT` file transfers.
 3. Dispatches parsed IRC lines into bind tables (`raw`, `pub`, `pubm`, `msg`, `msgm`, `join`, `part`, `kick`, `mode`, `ctcp`, `ctcr`, `evnt`) and evaluates Tcl/Python callbacks.
 4. Flushes `queue` lines (`now` -> `server` -> `help` -> `mode`) honoring rate/burst throttles.
 5. Fires `core.timers` (`utimer`/`timer`), `mod.registry.HookBus` periodic hooks (`secondly`, `minutely`, `five_minutely`, `hourly`, `daily`), and WebUI WebSocket broadcasts.

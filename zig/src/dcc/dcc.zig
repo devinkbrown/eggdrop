@@ -124,6 +124,7 @@ pub const DccEntry = struct {
     xfer_listening: bool = false,
     xfer_resume_pending: bool = false,
     xfer_resume_path: ?[]u8 = null,
+    tls_prompt_pending: bool = false,
 
     line_buf: net.socket.LineBuffer,
     write_q: net.socket.WriteQueue,
@@ -1252,6 +1253,9 @@ pub const DccManager = struct {
                         .request_client_cert = req_cert,
                         .verify_flags = @truncate(self.bot.config.ssl.verify_clients),
                     });
+                    if (self.bot.config.ssl.cert_auth >= 1) {
+                        ce.tls_prompt_pending = true;
+                    }
                 }
             }
 
@@ -1262,15 +1266,8 @@ pub const DccManager = struct {
                 }) catch {};
             }
 
-            if (!self.bot.config.security.stealth_telnets and !self.bot.config.security.stealth) {
-                self.sendBannerFile(ce, self.bot.config.paths.telnet_banner);
-                const prompt: []const u8 = if (self.bot.config.security.open_telnets)
-                    "Nickname? (or NEW)"
-                else
-                    "Please enter your nickname.";
-                try self.sendIdx(ce.idx, prompt);
-            } else if (self.bot.config.security.stealth_prompt.len > 0) {
-                try self.sendIdx(ce.idx, self.bot.config.security.stealth_prompt);
+            if (!ce.tls_prompt_pending) {
+                try self.sendTelnetLoginPrompt(ce);
             }
             var idx_b: [24]u8 = undefined;
             var port_b: [16]u8 = undefined;
@@ -1280,6 +1277,41 @@ pub const DccManager = struct {
             _ = self.bot.binds.trigger("listen", idx_s, &empty_fr, .{}, &.{ idx_s, ip_str, port_s });
             if (self.bot.hooks.mod_hook_fn) |mf| mf(self.bot.hooks.mod_ctx, 118); // HOOK_DCC_TELNET_HOSTRESOLVED
         }
+    }
+
+    fn sendTelnetLoginPrompt(self: *DccManager, ce: *DccEntry) !void {
+        if (!self.bot.config.security.stealth_telnets and !self.bot.config.security.stealth) {
+            self.sendBannerFile(ce, self.bot.config.paths.telnet_banner);
+            const prompt: []const u8 = if (self.bot.config.security.open_telnets)
+                "Nickname? (or NEW)"
+            else
+                "Please enter your nickname.";
+            try self.sendIdx(ce.idx, prompt);
+        } else if (self.bot.config.security.stealth_prompt.len > 0) {
+            try self.sendIdx(ce.idx, self.bot.config.security.stealth_prompt);
+        }
+    }
+
+    fn findUserByTlsCert(self: *const DccManager, t: *const net.tls_stream.TlsStream) ?*store.userdb.UserRec {
+        var sha256_buf: [128]u8 = undefined;
+        var sha1_buf: [128]u8 = undefined;
+        var bare_buf: [128]u8 = undefined;
+        for ([_]?[]const u8{ t.peerCertFpSha256(&sha256_buf), t.peerCertFpSha1(&sha1_buf) }) |fp_opt| {
+            if (fp_opt) |colon_fp| {
+                if (self.bot.users.getByCertfp(colon_fp)) |u| return u;
+                var blen: usize = 0;
+                for (colon_fp) |ch| {
+                    if (ch != ':' and blen < bare_buf.len) {
+                        bare_buf[blen] = ch;
+                        blen += 1;
+                    }
+                }
+                if (blen > 0) {
+                    if (self.bot.users.getByCertfp(bare_buf[0..blen])) |u| return u;
+                }
+            }
+        }
+        return null;
     }
 
     fn flushEntryWrite(_: *DccManager, e: *DccEntry) !usize {
@@ -1615,6 +1647,33 @@ pub const DccManager = struct {
                         const tls_idx_s = std.fmt.bufPrint(&tls_idx_b, "{d}", .{e.idx}) catch "0";
                         const tls_fr = core.flags.FlagRecord{};
                         _ = self.bot.binds.trigger("tls", tls_idx_s, &tls_fr, .{}, &.{tls_idx_s});
+
+                        if (e.dtype == .telnet_id and self.bot.config.ssl.cert_auth >= 1) {
+                            e.tls_prompt_pending = false;
+                            if (self.findUserByTlsCert(t)) |u| {
+                                const party_ok = !self.bot.config.security.require_p or
+                                    (u.flags & (core.flags.USER_PARTY | core.flags.USER_MASTER | core.flags.USER_OWNER)) != 0;
+                                if (party_ok) {
+                                    self.sendIdx(e.idx, "Authenticated via SSL certificate fingerprint.") catch {};
+                                    self.promoteToPartyline(e, u.handle) catch {};
+                                } else if (self.bot.config.ssl.cert_auth >= 2) {
+                                    self.sendIdx(e.idx, "No partyline access for certificate user.") catch {};
+                                    try to_close.append(self.allocator, e.idx);
+                                    continue;
+                                } else {
+                                    self.sendTelnetLoginPrompt(e) catch {};
+                                }
+                            } else if (self.bot.config.ssl.cert_auth >= 2) {
+                                self.sendIdx(e.idx, "Certificate fingerprint authorization required.") catch {};
+                                try to_close.append(self.allocator, e.idx);
+                                continue;
+                            } else {
+                                self.sendTelnetLoginPrompt(e) catch {};
+                            }
+                        } else if (e.tls_prompt_pending) {
+                            e.tls_prompt_pending = false;
+                            self.sendTelnetLoginPrompt(e) catch {};
+                        }
                     }
                     if (st != .established) continue;
                 }
@@ -2184,4 +2243,153 @@ test "DccManager parity gaps: listen/tout/lost binds, stealth, paranoid_telnet_f
     _ = chans.removeChannel("#paritydcc");
     try dm.handleInputLine(adm_sess, ".chanload", null);
     try std.testing.expect(chans.findByDname("#paritydcc") != null);
+}
+
+test "DCC TLS listener ssl-cert-auth=1 auto-logins matching certfp and ssl-cert-auth=2 rejects unknown" {
+    const a = std.testing.allocator;
+    const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
+    const pem = @import("../proto/pem.zig");
+    const x509_selfsign = @import("../proto/x509_selfsign.zig");
+
+    const buildCertCtx = struct {
+        fn build(alloc: std.mem.Allocator, seed_b: u8, cn: []const u8, der_out: *[1024]u8) !struct { ctx: net.tls_stream.TlsContext, der: []const u8 } {
+            const kp = try ecdsa_p256.generateDeterministic(@splat(seed_b));
+            const der = try x509_selfsign.buildSelfSignedEcdsaP256(der_out, .{
+                .common_name = cn,
+                .dns_names = &.{cn},
+                .not_before = 1_704_067_200,
+                .not_after = 1_924_991_999,
+                .serial = &.{seed_b},
+                .key_pair = kp,
+                .is_ca = false,
+            });
+            var c_pem_buf: [2048]u8 = undefined;
+            const c_pem = try pem.encode(&c_pem_buf, "CERTIFICATE", der);
+            var sec1: [39]u8 = undefined;
+            sec1[0] = 0x30;
+            sec1[1] = 37;
+            sec1[2] = 0x02;
+            sec1[3] = 0x01;
+            sec1[4] = 0x01;
+            sec1[5] = 0x04;
+            sec1[6] = 32;
+            @memcpy(sec1[7..39], &kp.secret_key.bytes);
+            var k_pem_buf: [256]u8 = undefined;
+            const k_pem = try pem.encode(&k_pem_buf, "EC PRIVATE KEY", &sec1);
+            var ctx = net.tls_stream.TlsContext.init(alloc);
+            errdefer ctx.deinit();
+            try ctx.loadCertAndKeyFromMemory(c_pem, k_pem);
+            return .{ .ctx = ctx, .der = der };
+        }
+    }.build;
+
+    var srv_der_buf: [1024]u8 = undefined;
+    var srv_built = try buildCertCtx(a, 0x71, "dcc-srv.local", &srv_der_buf);
+    defer srv_built.ctx.deinit();
+
+    var cli_der_buf: [1024]u8 = undefined;
+    var cli_built = try buildCertCtx(a, 0x72, "CertUser", &cli_der_buf);
+    defer cli_built.ctx.deinit();
+
+    var fp_buf: [128]u8 = undefined;
+    const cli_fp = try net.tls_stream.formatCertFpColonHex(cli_built.der, .sha256, &fp_buf);
+
+    const cfg_mod = @import("../config/config.zig");
+    var cfg = try cfg_mod.EggConfig.initDefault(a);
+    defer cfg.deinit();
+    cfg.ssl.cert_auth = 1;
+    var users = store.userdb.UserDb.init(a);
+    defer users.deinit();
+    var chans = store.channels.ChannelDb.init(a);
+    defer chans.deinit();
+    var timers = core.timers.TimerManager.init(a);
+    defer timers.deinit();
+    var logger = core.logging.Logger.init(a);
+    defer logger.deinit();
+    var binds = try script.binds.BindRegistry.initDefaults(a);
+    defer binds.deinit();
+    var traffic = net.socket.TrafficStats{};
+    var bot = try script.egg_api.BotState.init(a, &cfg, &users, &chans, &timers, &logger, &binds, &traffic);
+    defer bot.deinit();
+
+    const cu = try users.addUser("CertUser", null, core.flags.USER_PARTY | core.flags.USER_OP);
+    try cu.setOptStr(&cu.fprint, cli_fp, false);
+
+    var dm = DccManager.init(a, &bot, &srv_built.ctx);
+    defer dm.deinit();
+    const listen_e = try dm.addListener(core.cidr.IpAddr.parse("127.0.0.1").?, 0, true, .all, null);
+
+    // 1. ssl-cert-auth=1 auto-promotes matching fingerprint user straight to partyline
+    {
+        const conn = try net.socket.connectNonBlocking(core.cidr.IpAddr.parse("127.0.0.1").?, listen_e.port, null);
+        defer net.socket.closeFd(conn.fd);
+        var cli_tls = try net.tls_stream.TlsStream.initClient(a, &cli_built.ctx, .{
+            .server_name = "dcc-srv.local",
+            .verify_mode = .none,
+            .force_version = .tls13_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        var got_text: std.ArrayList(u8) = .empty;
+        defer got_text.deinit(a);
+        var rbuf: [512]u8 = undefined;
+        for (0..100) |_| {
+            try dm.step(null, 1_750_000_000_000);
+            if (!cli_tls.handshakeDone()) {
+                _ = try cli_tls.stepHandshake(conn.fd);
+            } else {
+                switch (try cli_tls.readPlaintext(conn.fd, &rbuf)) {
+                    .data => |n| try got_text.appendSlice(a, rbuf[0..n]),
+                    .would_block, .eof => {},
+                }
+            }
+            if (std.mem.indexOf(u8, got_text.items, "*** CertUser joined the party line.") != null) break;
+            net.socket.sleepMs(2);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, got_text.items, "Authenticated via SSL certificate fingerprint.") != null);
+        try std.testing.expect(dm.findByNick("CertUser") != null);
+    }
+
+    // 2. ssl-cert-auth=2 rejects client with unmatched certfp
+    cfg.ssl.cert_auth = 2;
+    var nocert_ctx = net.tls_stream.TlsContext.init(a);
+    defer nocert_ctx.deinit();
+    {
+        const conn = try net.socket.connectNonBlocking(core.cidr.IpAddr.parse("127.0.0.1").?, listen_e.port, null);
+        defer net.socket.closeFd(conn.fd);
+        var cli_tls = try net.tls_stream.TlsStream.initClient(a, &nocert_ctx, .{
+            .server_name = "dcc-srv.local",
+            .verify_mode = .none,
+            .force_version = .tls13_only,
+            .now_unix_seconds = 1_750_000_000,
+        });
+        defer cli_tls.deinit();
+
+        var got_text: std.ArrayList(u8) = .empty;
+        defer got_text.deinit(a);
+        var rbuf: [512]u8 = undefined;
+        var closed = false;
+        for (0..100) |_| {
+            try dm.step(null, 1_750_000_000_000);
+            if (!cli_tls.handshakeDone()) {
+                _ = try cli_tls.stepHandshake(conn.fd);
+            } else {
+                switch (cli_tls.readPlaintext(conn.fd, &rbuf) catch {
+                    closed = true;
+                    break;
+                }) {
+                    .data => |n| try got_text.appendSlice(a, rbuf[0..n]),
+                    .eof => {
+                        closed = true;
+                        break;
+                    },
+                    .would_block => {},
+                }
+            }
+            if (closed and dm.entries.items.len == 1) break;
+            net.socket.sleepMs(2);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, got_text.items, "Certificate fingerprint authorization required.") != null);
+    }
 }

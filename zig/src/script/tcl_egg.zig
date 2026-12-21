@@ -20,10 +20,30 @@ pub const ExtCmdEntry = struct {
     ctx: ?*anyopaque,
 };
 
+pub const PendingTclDns = struct {
+    engine: *TclEngine,
+    req_id: u64,
+    target: []u8,
+    cb_proc: []u8,
+    extra: [][]u8,
+
+    pub fn deinit(self: *PendingTclDns, allocator: std.mem.Allocator) void {
+        allocator.free(self.target);
+        allocator.free(self.cb_proc);
+        for (self.extra) |ex| allocator.free(ex);
+        allocator.free(self.extra);
+        allocator.destroy(self);
+    }
+};
+
 pub const TclEngine = struct {
     allocator: std.mem.Allocator,
     interp: tcl.Interp,
     bot: *egg_api.BotState,
+    worker_pool: ?*net.worker_pool.WorkerPool = null,
+    shutting_down: bool = false,
+    dns_req_seq: u64 = 0,
+    pending_dns: std.ArrayList(*PendingTclDns) = .empty,
     udef_defs: std.StringHashMapUnmanaged(UdefKind) = .{},
     ext_cmds: std.StringHashMapUnmanaged(ExtCmdEntry) = .{},
 
@@ -76,6 +96,9 @@ pub const TclEngine = struct {
         var eit = self.ext_cmds.iterator();
         while (eit.next()) |e| self.allocator.free(e.key_ptr.*);
         self.ext_cmds.deinit(self.allocator);
+
+        for (self.pending_dns.items) |pd| pd.deinit(self.allocator);
+        self.pending_dns.deinit(self.allocator);
 
         self.interp.deinit();
         self.allocator.destroy(self);
@@ -551,12 +574,110 @@ fn tclGetUdefs(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) 
     return out.toOwnedSlice(interp.allocator);
 }
 
+    fn invokeDnsCallback(engine: *TclEngine, pd: *PendingTclDns, ip_str: []const u8, host_str: []const u8, status_str: []const u8) void {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(engine.allocator);
+        argv.append(engine.allocator, pd.cb_proc) catch return;
+        argv.append(engine.allocator, ip_str) catch return;
+        argv.append(engine.allocator, host_str) catch return;
+        argv.append(engine.allocator, status_str) catch return;
+        for (pd.extra) |a| argv.append(engine.allocator, a) catch return;
+        const out = engine.interp.invoke(argv.items) catch |err| {
+            engine.bot.logger.putLog(core.flags.LOG_MISC, "*", "Tcl dnslookup callback error ({s}): {s} ({s})", .{
+                pd.cb_proc, @errorName(err), engine.interp.result,
+            });
+            return;
+        };
+        engine.allocator.free(out);
+    }
+
+    fn takePendingDns(engine: *TclEngine, pd: *PendingTclDns) void {
+        for (engine.pending_dns.items, 0..) |item, idx| {
+            if (item == pd) {
+                _ = engine.pending_dns.orderedRemove(idx);
+                break;
+            }
+        }
+    }
+
+    fn onAsyncHostResolved(raw: ?*anyopaque, req_id: u64, _: []const u8, addr_opt: ?core.cidr.IpAddr) void {
+        const pd: *PendingTclDns = @ptrCast(@alignCast(raw.?));
+        const engine = pd.engine;
+        takePendingDns(engine, pd);
+        defer pd.deinit(engine.allocator);
+        if (engine.shutting_down or pd.req_id != req_id) return;
+        var ipbuf: [64]u8 = undefined;
+        if (addr_opt) |ip| {
+            const ip_str = ip.format(&ipbuf) catch "0.0.0.0";
+            invokeDnsCallback(engine, pd, ip_str, pd.target, "1");
+        } else {
+            invokeDnsCallback(engine, pd, "0.0.0.0", pd.target, "0");
+        }
+    }
+
+    fn onAsyncPtrResolved(raw: ?*anyopaque, req_id: u64, ip_str: []const u8, host_opt: ?[]const u8) void {
+        const pd: *PendingTclDns = @ptrCast(@alignCast(raw.?));
+        const engine = pd.engine;
+        takePendingDns(engine, pd);
+        defer pd.deinit(engine.allocator);
+        if (engine.shutting_down or pd.req_id != req_id) return;
+        invokeDnsCallback(engine, pd, ip_str, host_opt orelse ip_str, "1");
+    }
+
 fn tclDnsLookup(interp: *tcl.Interp, ctx: ?*anyopaque, args: []const []const u8) tcl.EvalError![]u8 {
     const engine: *TclEngine = @ptrCast(@alignCast(ctx.?));
     if (args.len < 3) return interp.fail("wrong # args: should be \"dnslookup ip-or-host callback ?arg ...?\"", .{});
     const target = args[1];
     const cb_proc = args[2];
     const extra = args[3..];
+
+    if (engine.worker_pool) |wp| {
+        engine.dns_req_seq +%= 1;
+        const req_id = engine.dns_req_seq;
+        const pd = try engine.allocator.create(PendingTclDns);
+        errdefer engine.allocator.destroy(pd);
+        const ex_slice = try engine.allocator.alloc([]u8, extra.len);
+        var filled: usize = 0;
+        errdefer {
+            for (ex_slice[0..filled]) |s| engine.allocator.free(s);
+            engine.allocator.free(ex_slice);
+        }
+        for (extra, 0..) |ea, idx| {
+            ex_slice[idx] = try engine.allocator.dupe(u8, ea);
+            filled += 1;
+        }
+        const tdup = try engine.allocator.dupe(u8, target);
+        errdefer engine.allocator.free(tdup);
+        const cbdup = try engine.allocator.dupe(u8, cb_proc);
+        errdefer engine.allocator.free(cbdup);
+        pd.* = .{
+            .engine = engine,
+            .req_id = req_id,
+            .target = tdup,
+            .cb_proc = cbdup,
+            .extra = ex_slice,
+        };
+        try engine.pending_dns.append(engine.allocator, pd);
+
+        if (core.cidr.IpAddr.parse(target)) |ip| {
+            if (engine.bot.hooks.mod_hook_fn) |mf| mf(engine.bot.hooks.mod_ctx, 112); // HOOK_DNS_HOSTBYIP
+            var ipbuf: [64]u8 = undefined;
+            const ip_fmt = ip.format(&ipbuf) catch target;
+            wp.resolvePtrAsync(ip, ip_fmt, req_id, onAsyncPtrResolved, pd) catch {
+                takePendingDns(engine, pd);
+                pd.deinit(engine.allocator);
+                return interp.fail("dnslookup dispatch failed", .{});
+            };
+        } else {
+            if (engine.bot.hooks.mod_hook_fn) |mf| mf(engine.bot.hooks.mod_ctx, 113); // HOOK_DNS_IPBYHOST
+            _ = wp.resolveHostAsync(target, engine.bot.config.network.prefer_ipv6, req_id, onAsyncHostResolved, pd) catch {
+                takePendingDns(engine, pd);
+                pd.deinit(engine.allocator);
+                return interp.fail("dnslookup dispatch failed", .{});
+            };
+        }
+        return interp.allocator.dupe(u8, "");
+    }
 
     var ipbuf: [64]u8 = undefined;
     var ip_str: []const u8 = target;
@@ -1060,4 +1181,37 @@ test "TclEngine dnslookup dispatches HOOK_DNS_HOSTBYIP (112) and HOOK_DNS_IPBYHO
     defer a.free(r);
     try std.testing.expectEqual(@as(usize, 1), DnsProbe.h_ip);
     try std.testing.expectEqual(@as(usize, 1), DnsProbe.h_host);
+
+    // Async dnslookup through WorkerPool wakes Reactor and delivers Tcl callback via drainCompletions
+    var reactor = try net.reactor.Reactor.initWithBackend(a, 16, .poll);
+    defer reactor.deinit();
+    const wp = try net.worker_pool.WorkerPool.init(a, 2, &reactor);
+    defer {
+        eng.shutting_down = true;
+        wp.deinit();
+    }
+    eng.worker_pool = wp;
+    defer eng.worker_pool = null;
+
+    const r_async = try eng.eval(
+        \\set async_ptr_res ""
+        \\set async_host_res ""
+        \\proc async_ptr_cb {ip host ok tag} { global async_ptr_res; set async_ptr_res "$ip:$ok:$tag" }
+        \\proc async_host_cb {ip host ok tag} { global async_host_res; set async_host_res "$ip:$host:$ok:$tag" }
+        \\dnslookup 127.0.0.1 async_ptr_cb ptrok
+        \\dnslookup localhost async_host_cb hostok
+    );
+    defer a.free(r_async);
+
+    var evs: [8]net.reactor.Event = undefined;
+    for (0..200) |_| {
+        _ = try reactor.poll(&evs, 5);
+        _ = wp.drainCompletions();
+        const p_res: []const u8 = eng.interp.getVar("async_ptr_res") orelse "";
+        const h_res: []const u8 = eng.interp.getVar("async_host_res") orelse "";
+        if (p_res.len > 0 and h_res.len > 0) break;
+        net.socket.sleepMs(2);
+    }
+    try std.testing.expectEqualStrings("127.0.0.1:1:ptrok", eng.interp.getVar("async_ptr_res").?);
+    try std.testing.expectEqualStrings("127.0.0.1:localhost:1:hostok", eng.interp.getVar("async_host_res").?);
 }

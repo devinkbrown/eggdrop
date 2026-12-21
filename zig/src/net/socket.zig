@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const cidr = @import("../core/cidr.zig");
+const platform = @import("../substrate/platform.zig");
 
 pub const TrafficCategory = enum {
     irc,
@@ -583,4 +584,295 @@ test "selectLocalBind chooses matching IPv4/IPv6 vhost and rejects wrong-family 
     try std.testing.expect(selectLocalBind(v4_dst, "", "2001:db8::10") == null);
     try std.testing.expect(selectLocalBind(v4_dst, "2001:db8::10", "2001:db8::10") == null);
     try std.testing.expect(selectLocalBind(v6_dst, "192.0.2.10", "192.0.2.10") == null);
+}
+
+pub const ProxyKind = enum {
+    socks5,
+    socks4,
+    telnet_passthru,
+};
+
+pub const ProxySpec = struct {
+    kind: ProxyKind,
+    host: []const u8,
+    port: u16,
+};
+
+pub fn parseFirewallSpec(raw_in: []const u8) ?ProxySpec {
+    var s = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (s.len == 0) return null;
+
+    var kind: ProxyKind = .socks5;
+    var def_port: u16 = 1080;
+    if (s[0] == '!') {
+        kind = .telnet_passthru;
+        def_port = 23;
+        s = std.mem.trimStart(u8, s[1..], " \t");
+    } else if (std.ascii.startsWithIgnoreCase(s, "socks5://")) {
+        kind = .socks5;
+        def_port = 1080;
+        s = s[9..];
+    } else if (std.ascii.startsWithIgnoreCase(s, "socks4a://")) {
+        kind = .socks4;
+        def_port = 1080;
+        s = s[10..];
+    } else if (std.ascii.startsWithIgnoreCase(s, "socks4://")) {
+        kind = .socks4;
+        def_port = 1080;
+        s = s[9..];
+    }
+    if (s.len == 0) return null;
+
+    if (s[0] == '[') {
+        const end_b = std.mem.indexOfScalar(u8, s, ']') orelse return null;
+        const host = s[1..end_b];
+        if (host.len == 0) return null;
+        var port = def_port;
+        if (end_b + 1 < s.len and s[end_b + 1] == ':') {
+            port = std.fmt.parseUnsigned(u16, s[end_b + 2 ..], 10) catch return null;
+        }
+        return .{ .kind = kind, .host = host, .port = port };
+    }
+    if (std.mem.lastIndexOfScalar(u8, s, ':')) |col| {
+        if (std.mem.indexOfScalar(u8, s[0..col], ':') == null) {
+            const host = s[0..col];
+            const port = std.fmt.parseUnsigned(u16, s[col + 1 ..], 10) catch return null;
+            if (host.len == 0 or port == 0) return null;
+            return .{ .kind = kind, .host = host, .port = port };
+        }
+    }
+    return .{ .kind = kind, .host = s, .port = def_port };
+}
+
+fn writeAllWithTimeout(fd: std.posix.fd_t, data: []const u8, deadline_ms: i64) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        if (try writeNonBlocking(fd, data[off..])) |n| {
+            off += n;
+            continue;
+        }
+        const rem = deadline_ms - platform.monotonicMillis();
+        if (rem <= 0) return error.ConnectionTimedOut;
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const rc = try std.posix.poll(&pfd, @intCast(@min(rem, 100)));
+        if (rc > 0 and (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP)) != 0) {
+            return error.ProxyFailed;
+        }
+    }
+}
+
+fn readExactWithTimeout(fd: std.posix.fd_t, buf: []u8, deadline_ms: i64) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        if (try readNonBlocking(fd, buf[off..])) |n| {
+            if (n == 0) return error.ProxyClosed;
+            off += n;
+            continue;
+        }
+        const rem = deadline_ms - platform.monotonicMillis();
+        if (rem <= 0) return error.ConnectionTimedOut;
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const rc = try std.posix.poll(&pfd, @intCast(@min(rem, 100)));
+        if (rc > 0 and (pfd[0].revents & std.posix.POLL.ERR) != 0) {
+            return error.ProxyFailed;
+        }
+    }
+}
+
+/// Complete an outbound SOCKS5 (RFC 1928), SOCKS4/4a, or Sun telnet-passthru proxy
+/// CONNECT negotiation on an already-connected socket `fd`.
+pub fn negotiateProxySync(
+    fd: std.posix.fd_t,
+    kind: ProxyKind,
+    dest_host: []const u8,
+    dest_ip: ?cidr.IpAddr,
+    dest_port: u16,
+    timeout_ms: i64,
+) !void {
+    const deadline_ms = platform.monotonicMillis() + @max(timeout_ms, 500);
+    const parsed_ip = dest_ip orelse cidr.IpAddr.parse(dest_host);
+
+    switch (kind) {
+        .telnet_passthru => {
+            var buf: [384]u8 = undefined;
+            const msg = try std.fmt.bufPrint(&buf, "{s} {d}\r\n", .{ dest_host, dest_port });
+            try writeAllWithTimeout(fd, msg, deadline_ms);
+        },
+        .socks4 => {
+            var req: [300]u8 = undefined;
+            req[0] = 0x04;
+            req[1] = 0x01; // CONNECT
+            std.mem.writeInt(u16, req[2..4], dest_port, .big);
+            var len: usize = 8;
+            if (parsed_ip) |ip| {
+                switch (ip) {
+                    .v4 => |b| {
+                        @memcpy(req[4..8], &b);
+                        req[8] = 0; // empty userid
+                        len = 9;
+                    },
+                    .v6 => return error.ProxyAddressUnsupported,
+                }
+            } else {
+                // SOCKS4a: 0.0.0.1 + empty user + hostname\0
+                req[4] = 0;
+                req[5] = 0;
+                req[6] = 0;
+                req[7] = 1;
+                req[8] = 0;
+                if (dest_host.len == 0 or dest_host.len > 255) return error.NameTooLong;
+                @memcpy(req[9 .. 9 + dest_host.len], dest_host);
+                req[9 + dest_host.len] = 0;
+                len = 10 + dest_host.len;
+            }
+            try writeAllWithTimeout(fd, req[0..len], deadline_ms);
+            var resp: [8]u8 = undefined;
+            try readExactWithTimeout(fd, &resp, deadline_ms);
+            if (resp[0] != 0x00 or resp[1] != 0x5A) return error.ProxyRejected;
+        },
+        .socks5 => {
+            // Greeting: VER=5, NMETHODS=1, NO AUTH(0)
+            try writeAllWithTimeout(fd, &.{ 0x05, 0x01, 0x00 }, deadline_ms);
+            var auth_rep: [2]u8 = undefined;
+            try readExactWithTimeout(fd, &auth_rep, deadline_ms);
+            if (auth_rep[0] != 0x05 or auth_rep[1] != 0x00) return error.ProxyAuthFailed;
+
+            var req: [300]u8 = undefined;
+            req[0] = 0x05;
+            req[1] = 0x01; // CONNECT
+            req[2] = 0x00; // RSV
+            var off: usize = 4;
+            if (parsed_ip) |ip| {
+                switch (ip) {
+                    .v4 => |b| {
+                        req[3] = 0x01;
+                        @memcpy(req[4..8], &b);
+                        off = 8;
+                    },
+                    .v6 => |b| {
+                        req[3] = 0x04;
+                        @memcpy(req[4..20], &b);
+                        off = 20;
+                    },
+                }
+            } else {
+                if (dest_host.len == 0 or dest_host.len > 255) return error.NameTooLong;
+                req[3] = 0x03;
+                req[4] = @intCast(dest_host.len);
+                @memcpy(req[5 .. 5 + dest_host.len], dest_host);
+                off = 5 + dest_host.len;
+            }
+            std.mem.writeInt(u16, req[off..][0..2], dest_port, .big);
+            try writeAllWithTimeout(fd, req[0 .. off + 2], deadline_ms);
+
+            var hdr: [4]u8 = undefined;
+            try readExactWithTimeout(fd, &hdr, deadline_ms);
+            if (hdr[0] != 0x05 or hdr[1] != 0x00) return error.ProxyRejected;
+            const addr_tail: usize = switch (hdr[3]) {
+                0x01 => 4 + 2,
+                0x04 => 16 + 2,
+                0x03 => blk: {
+                    var lbuf: [1]u8 = undefined;
+                    try readExactWithTimeout(fd, &lbuf, deadline_ms);
+                    break :blk @as(usize, lbuf[0]) + 2;
+                },
+                else => return error.ProxyProtocolError,
+            };
+            var drain: [260]u8 = undefined;
+            try readExactWithTimeout(fd, drain[0..addr_tail], deadline_ms);
+        },
+    }
+}
+
+test "parseFirewallSpec and negotiateProxySync over loopback SOCKS5, SOCKS4a, and telnet passthru" {
+    const p5 = parseFirewallSpec("socks5://proxy.example:1080").?;
+    try std.testing.expectEqual(ProxyKind.socks5, p5.kind);
+    try std.testing.expectEqualStrings("proxy.example", p5.host);
+    try std.testing.expectEqual(@as(u16, 1080), p5.port);
+
+    const p4 = parseFirewallSpec("socks4a://127.0.0.1:9050").?;
+    try std.testing.expectEqual(ProxyKind.socks4, p4.kind);
+    try std.testing.expectEqual(@as(u16, 9050), p4.port);
+
+    const pt = parseFirewallSpec("!sun-barr.ebay:3666").?;
+    try std.testing.expectEqual(ProxyKind.telnet_passthru, pt.kind);
+    try std.testing.expectEqualStrings("sun-barr.ebay", pt.host);
+    try std.testing.expectEqual(@as(u16, 3666), pt.port);
+
+    // 1. Live SOCKS5 loopback handshake
+    {
+        var l = try ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer l.deinit();
+        const conn = try connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, l.port, null);
+        defer closeFd(conn.fd);
+
+        const Server5 = struct {
+            fn run(listener: *ListenerSocket) void {
+                var acc_fd: std.posix.fd_t = -1;
+                for (0..50) |_| {
+                    if (listener.accept() catch null) |acc| {
+                        acc_fd = acc.fd;
+                        break;
+                    }
+                    sleepMs(1);
+                }
+                if (acc_fd < 0) return;
+                defer closeFd(acc_fd);
+                var g: [3]u8 = undefined;
+                readExactWithTimeout(acc_fd, &g, platform.monotonicMillis() + 2000) catch return;
+                writeAllWithTimeout(acc_fd, &.{ 0x05, 0x00 }, platform.monotonicMillis() + 2000) catch return;
+                var req: [64]u8 = undefined;
+                var got: usize = 0;
+                for (0..50) |_| {
+                    if (readNonBlocking(acc_fd, req[got..]) catch null) |n| {
+                        got += n;
+                        if (got >= 15) break;
+                    }
+                    sleepMs(1);
+                }
+                if (got >= 7 and req[0] == 0x05 and req[3] == 0x03) {
+                    writeAllWithTimeout(acc_fd, &.{ 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1A, 0x0B }, platform.monotonicMillis() + 2000) catch {};
+                }
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Server5.run, .{&l});
+        defer th.join();
+        try negotiateProxySync(conn.fd, .socks5, "irc.libera.chat", null, 6697, 2000);
+    }
+
+    // 2. Live SOCKS4a loopback handshake
+    {
+        var l = try ListenerSocket.bindAndListen(cidr.IpAddr.parse("127.0.0.1").?, 0, 4);
+        defer l.deinit();
+        const conn = try connectNonBlocking(cidr.IpAddr.parse("127.0.0.1").?, l.port, null);
+        defer closeFd(conn.fd);
+
+        const Server4 = struct {
+            fn run(listener: *ListenerSocket) void {
+                var acc_fd: std.posix.fd_t = -1;
+                for (0..50) |_| {
+                    if (listener.accept() catch null) |acc| {
+                        acc_fd = acc.fd;
+                        break;
+                    }
+                    sleepMs(1);
+                }
+                if (acc_fd < 0) return;
+                defer closeFd(acc_fd);
+                var req: [64]u8 = undefined;
+                for (0..50) |_| {
+                    if (readNonBlocking(acc_fd, &req) catch null) |n| {
+                        if (n >= 10 and req[0] == 0x04 and req[1] == 0x01) {
+                            writeAllWithTimeout(acc_fd, &.{ 0x00, 0x5A, 0x1A, 0x0B, 127, 0, 0, 1 }, platform.monotonicMillis() + 2000) catch {};
+                            break;
+                        }
+                    }
+                    sleepMs(1);
+                }
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Server4.run, .{&l});
+        defer th.join();
+        try negotiateProxySync(conn.fd, .socks4, "irc.libera.chat", null, 6667, 2000);
+    }
 }

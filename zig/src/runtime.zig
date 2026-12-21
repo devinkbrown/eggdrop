@@ -136,6 +136,15 @@ pub const ZigdropRuntime = struct {
         if (self.cfg.ssl.dhparam.len > 0) {
             self.tls_ctx.setDhparam(self.cfg.ssl.dhparam) catch {};
         }
+        if (self.cfg.network.dns_dot_server.len > 0) {
+            self.worker_pool.configureDot(
+                self.cfg.network.dns_dot_server,
+                self.cfg.network.dns_dot_port,
+                self.cfg.network.dns_dot_servername,
+                &self.tls_ctx,
+            ) catch {};
+        }
+        self.tcl_engine.worker_pool = self.worker_pool;
 
         self.irc_client = try irc.client.IrcClient.init(allocator, &self.bot, .{
             .tls_ctx = &self.tls_ctx,
@@ -224,6 +233,7 @@ pub const ZigdropRuntime = struct {
 
     pub fn deinit(self: *ZigdropRuntime) void {
         self.irc_client.dns_req_id +%= 1;
+        self.tcl_engine.shutting_down = true;
         self.botnet_eng.shutting_down = true;
         self.dcc_mgr.shutting_down = true;
         self.worker_pool.deinit();
@@ -520,6 +530,30 @@ pub const ZigdropRuntime = struct {
         self.mod_mgr.hooks.callHook(.userfile);
     }
 
+    /// Serialize flat-file state on the main thread and offload atomic disk write + fsync + rename
+    /// to `WorkerPool` so periodic hourly saves do not stall the reactor.
+    pub fn saveStateAsync(self: *ZigdropRuntime) !void {
+        if (self.cfg.paths.store_backend == .wal_kv and self.cfg.paths.wal_path.len > 0) {
+            return self.saveState();
+        }
+        if (self.cfg.logging.quiet_save == 0) {
+            self.logger.putLog(core.flags.LOG_MISC, "*", "Writing user file...", .{});
+        }
+        const botnick = self.bot.effectiveBotnetNick();
+        if (self.cfg.paths.userfile.len > 0) {
+            const ublob = try self.users.writeUserfileV4(self.allocator, &self.chans, botnick);
+            defer self.allocator.free(ublob);
+            try self.worker_pool.submitAtomicWrite(self.cfg.paths.userfile, ublob, self.cfg.paths.userfile_perm);
+            self.users.clearAllDirtyFlags();
+        }
+        if (self.cfg.paths.chanfile.len > 0) {
+            const cblob = try self.chans.writeChanfile(self.allocator, botnick);
+            defer self.allocator.free(cblob);
+            try self.worker_pool.submitAtomicWrite(self.cfg.paths.chanfile, cblob, self.cfg.paths.userfile_perm);
+        }
+        self.mod_mgr.hooks.callHook(.userfile);
+    }
+
     fn loadScriptFile(self: *ZigdropRuntime, path: []const u8) !void {
         if (comptime build_options.enable_python) {
             if (std.mem.endsWith(u8, path, ".py")) {
@@ -700,7 +734,7 @@ pub const ZigdropRuntime = struct {
             self.last_hour_s = now_s;
             self.mod_mgr.hooks.callHook(.hourly);
             if (self.cfg.behaviour.hourly_updates != 0) {
-                self.saveState() catch {};
+                self.saveStateAsync() catch {};
             }
         }
         if ((now_s - self.last_day_s) >= 86400) {

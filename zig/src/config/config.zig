@@ -108,6 +108,7 @@ pub const NetworkConfig = struct {
     vhost4: []u8,
     vhost6: []u8,
     nat_ip: []u8,
+    firewall: []u8,
     prefer_ipv6: bool = false,
     default_port: u16 = 6667,
     connect_timeout: u32 = 15,
@@ -285,6 +286,7 @@ pub const EggConfig = struct {
                 .vhost4 = try allocator.dupe(u8, ""),
                 .vhost6 = try allocator.dupe(u8, ""),
                 .nat_ip = try allocator.dupe(u8, ""),
+                .firewall = try allocator.dupe(u8, ""),
                 .reserved_portrange = try allocator.dupe(u8, ""),
                 .dns_dot_server = try allocator.dupe(u8, ""),
                 .dns_dot_servername = try allocator.dupe(u8, ""),
@@ -352,7 +354,7 @@ pub const EggConfig = struct {
             self.paths.notefile,       self.paths.help_path,      self.paths.text_path,     self.paths.motd,
             self.paths.telnet_banner,  self.paths.mod_path,       self.paths.wal_path,      self.logging.timestamp_format,
             self.logging.logfile_suffix, self.network.vhost4,     self.network.vhost6,      self.network.nat_ip,
-            self.network.reserved_portrange, self.network.dns_dot_server, self.network.dns_dot_servername,
+            self.network.firewall,       self.network.reserved_portrange, self.network.dns_dot_server, self.network.dns_dot_servername,
             self.ssl.privatekey,       self.ssl.certificate,      self.ssl.capath,          self.ssl.cafile,
             self.ssl.ciphers,          self.ssl.dhparam,          self.security.stealth_prompt, self.security.telnet_flood,
             self.behaviour.console_flags, self.irc.net_type,      self.irc.opchars,         self.irc.flood_msg,
@@ -662,6 +664,7 @@ pub fn loadToml(allocator: std.mem.Allocator, text: []const u8) !EggConfig {
     try readOptStr(&cfg, &doc, "network.vhost4", &cfg.network.vhost4);
     try readOptStr(&cfg, &doc, "network.vhost6", &cfg.network.vhost6);
     try readOptStr(&cfg, &doc, "network.nat_ip", &cfg.network.nat_ip);
+    try readOptStr(&cfg, &doc, "network.firewall", &cfg.network.firewall);
     readOptBool(&doc, "network.prefer_ipv6", &cfg.network.prefer_ipv6);
     readOptU16(&doc, "network.default_port", &cfg.network.default_port);
     readOptU32(&doc, "network.connect_timeout", &cfg.network.connect_timeout);

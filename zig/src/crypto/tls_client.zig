@@ -434,6 +434,7 @@ const HandshakeMsg = struct {
 /// Test-only client-certificate signing key (mutual TLS loopback tests).
 const ClientCertKey = union(enum) {
     ed25519: sign.KeyPair,
+    std_ed25519: std.crypto.sign.Ed25519.KeyPair,
     ecdsa_p256: ecdsa_p256.KeyPair,
     rsa: rsa_sign.PrivateKey,
 };
@@ -1082,6 +1083,27 @@ pub const Client = struct {
         const ticket = self.captured_session_ticket orelse return null;
         self.captured_session_ticket = null;
         return ticket;
+    }
+
+    pub fn setClientCertStdEd25519(self: *Client, der: []const u8, key_pair: std.crypto.sign.Ed25519.KeyPair) void {
+        self.client_cert_der = der;
+        self.client_key_pair = .{ .std_ed25519 = key_pair };
+    }
+
+    /// Production client certificate attachment (`Ed25519`, `ECDSA P-256`, or `RSA`).
+    pub fn setClientCertEd25519(self: *Client, der: []const u8, key_pair: sign.KeyPair) void {
+        self.client_cert_der = der;
+        self.client_key_pair = .{ .ed25519 = key_pair };
+    }
+
+    pub fn setClientCertEcdsaP256(self: *Client, der: []const u8, key_pair: ecdsa_p256.KeyPair) void {
+        self.client_cert_der = der;
+        self.client_key_pair = .{ .ecdsa_p256 = key_pair };
+    }
+
+    pub fn setClientCertRsa(self: *Client, der: []const u8, key: rsa_sign.PrivateKey) void {
+        self.client_cert_der = der;
+        self.client_key_pair = .{ .rsa = key };
     }
 
     /// Test-only: configure a client certificate to present in response to a
@@ -3209,6 +3231,12 @@ pub const Client = struct {
         switch (key_pair) {
             .ed25519 => |kp| {
                 const sig = kp.sign(input) catch return error.BadSignature;
+                try appendU16(self.allocator, &body, @backingInt(tls_signature_scheme.SignatureScheme.ed25519));
+                try appendU16(self.allocator, &body, @intCast(sig.len));
+                try body.appendSlice(self.allocator, &sig);
+            },
+            .std_ed25519 => |kp| {
+                const sig = (kp.sign(input, null) catch return error.BadSignature).toBytes();
                 try appendU16(self.allocator, &body, @backingInt(tls_signature_scheme.SignatureScheme.ed25519));
                 try appendU16(self.allocator, &body, @intCast(sig.len));
                 try body.appendSlice(self.allocator, &sig);

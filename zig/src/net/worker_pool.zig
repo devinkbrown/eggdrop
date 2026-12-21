@@ -13,11 +13,13 @@ const cidr = @import("../core/cidr.zig");
 const platform = @import("../substrate/platform.zig");
 const socket = @import("socket.zig");
 const reactor_mod = @import("reactor.zig");
+const tls_stream = @import("tls_stream.zig");
 const dns = @import("dns.zig");
 
 pub const JobFn = *const fn (*anyopaque) void;
 pub const CompletionFn = *const fn (*anyopaque) void;
 pub const DnsResolveCallback = *const fn (ctx: ?*anyopaque, req_id: u64, host: []const u8, addr: ?cidr.IpAddr) void;
+pub const PtrResolveCallback = *const fn (ctx: ?*anyopaque, req_id: u64, ip_str: []const u8, host: ?[]const u8) void;
 
 pub const Job = struct {
     run_fn: JobFn,
@@ -116,8 +118,16 @@ pub const WorkerPool = struct {
     completions_mutex: std.atomic.Mutex = .unlocked,
     completions: std.ArrayList(Completion) = .empty,
 
+    write_queue_mutex: std.atomic.Mutex = .unlocked,
+    write_exec_mutex: std.atomic.Mutex = .unlocked,
+    write_jobs: std.ArrayList(*AtomicWriteJob) = .empty,
+
     dns_mutex: std.atomic.Mutex = .unlocked,
     dns_cache: dns.DnsCache,
+    dot_host: ?[]u8 = null,
+    dot_port: u16 = 853,
+    dot_sni: ?[]u8 = null,
+    dot_tls_ctx: ?*const tls_stream.TlsContext = null,
 
     wake_seq: std.atomic.Value(u32) = .init(0),
     in_flight: std.atomic.Value(usize) = .init(0),
@@ -170,7 +180,15 @@ pub const WorkerPool = struct {
         const ts_alloc = self.mutex_alloc.allocator();
         self.jobs.deinit(ts_alloc);
         self.completions.deinit(ts_alloc);
+        for (self.write_jobs.items) |wj| {
+            ts_alloc.free(wj.path);
+            ts_alloc.free(wj.data);
+            ts_alloc.destroy(wj);
+        }
+        self.write_jobs.deinit(ts_alloc);
         self.dns_cache.deinit();
+        if (self.dot_host) |h| self.backing_allocator.free(h);
+        if (self.dot_sni) |s| self.backing_allocator.free(s);
         self.backing_allocator.free(self.threads);
         self.backing_allocator.destroy(self);
     }
@@ -264,10 +282,49 @@ pub const WorkerPool = struct {
                 defer self.queue_mutex.unlock();
                 break :blk self.jobs.items.len;
             };
-            if (pending_jobs == 0 and self.in_flight.load(.acquire) == 0) break;
+            const pending_writes = blk: {
+                lockSpin(&self.write_queue_mutex);
+                defer self.write_queue_mutex.unlock();
+                break :blk self.write_jobs.items.len;
+            };
+            if (pending_jobs == 0 and pending_writes == 0 and self.in_flight.load(.acquire) == 0) break;
             socket.sleepMs(1);
         }
         _ = self.drainCompletions();
+    }
+
+    pub fn configureDot(
+        self: *WorkerPool,
+        server_spec: []const u8,
+        default_port: u16,
+        sni_override: []const u8,
+        tls_ctx: *const tls_stream.TlsContext,
+    ) !void {
+        const trimmed = std.mem.trim(u8, server_spec, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        var host_part = trimmed;
+        var port: u16 = if (default_port > 0) default_port else 853;
+        if (std.mem.lastIndexOfScalar(u8, trimmed, ':')) |col| {
+            const p_str = trimmed[col + 1 ..];
+            if (std.fmt.parseUnsigned(u16, p_str, 10)) |p| {
+                host_part = trimmed[0..col];
+                port = p;
+            } else |_| {}
+        }
+        const sni_src = if (std.mem.trim(u8, sni_override, " \t\r\n").len > 0) sni_override else host_part;
+        const hdup = try self.backing_allocator.dupe(u8, host_part);
+        errdefer self.backing_allocator.free(hdup);
+        const sdup = try self.backing_allocator.dupe(u8, sni_src);
+
+        lockSpin(&self.dns_mutex);
+        defer self.dns_mutex.unlock();
+        if (self.dot_host) |old| self.backing_allocator.free(old);
+        if (self.dot_sni) |old| self.backing_allocator.free(old);
+        self.dot_host = hdup;
+        self.dot_port = port;
+        self.dot_sni = sdup;
+        self.dot_tls_ctx = tls_ctx;
     }
 
     pub fn lookupCachedOrLiteral(self: *WorkerPool, host: []const u8) ?cidr.IpAddr {
@@ -295,14 +352,48 @@ pub const WorkerPool = struct {
         fn run(raw: *anyopaque) void {
             const j: *DnsJob = @ptrCast(@alignCast(raw));
             const alloc = j.pool.threadSafeAllocator();
-            if (dns.resolveHostSyncWithTimeout(alloc, j.host, j.prefer_ipv6, j.ns_override, j.ns_port, 3000)) |ip| {
+
+            var dot_host_copy: ?[]u8 = null;
+            var dot_sni_copy: ?[]u8 = null;
+            var dot_port: u16 = 853;
+            var dot_ctx: ?*const tls_stream.TlsContext = null;
+            if (j.ns_override == null) {
+                lockSpin(&j.pool.dns_mutex);
+                if (j.pool.dot_host) |dh| {
+                    if (j.pool.dot_tls_ctx) |tc| {
+                        dot_host_copy = alloc.dupe(u8, dh) catch null;
+                        dot_sni_copy = if (j.pool.dot_sni) |ds| (alloc.dupe(u8, ds) catch null) else null;
+                        dot_port = j.pool.dot_port;
+                        dot_ctx = tc;
+                    }
+                }
+                j.pool.dns_mutex.unlock();
+            }
+            defer if (dot_host_copy) |dh| alloc.free(dh);
+            defer if (dot_sni_copy) |ds| alloc.free(ds);
+
+            const dot_res: ?cidr.IpAddr = if (dot_host_copy != null and dot_ctx != null)
+                dns.resolveDotSync(
+                    alloc,
+                    dot_host_copy.?,
+                    dot_port,
+                    dot_sni_copy orelse dot_host_copy.?,
+                    j.host,
+                    j.prefer_ipv6,
+                    dot_ctx.?,
+                    3000,
+                ) catch null
+            else
+                null;
+
+            if (dot_res orelse (dns.resolveHostSyncWithTimeout(alloc, j.host, j.prefer_ipv6, j.ns_override, j.ns_port, 3000) catch null)) |ip| {
                 j.result = ip;
                 const one = [_]cidr.IpAddr{ip};
                 const now_ms = platform.monotonicMillis();
                 lockSpin(&j.pool.dns_mutex);
                 j.pool.dns_cache.put(j.host, &one, 300, now_ms) catch {};
                 j.pool.dns_mutex.unlock();
-            } else |_| {
+            } else {
                 j.result = null;
             }
             j.pool.postCompletion(deliver, j);
@@ -365,6 +456,57 @@ pub const WorkerPool = struct {
         return false;
     }
 
+    const PtrJob = struct {
+        pool: *WorkerPool,
+        ip: cidr.IpAddr,
+        ip_str: []u8,
+        req_id: u64,
+        cb: PtrResolveCallback,
+        cb_ctx: ?*anyopaque,
+        result: ?[]u8 = null,
+
+        fn run(raw: *anyopaque) void {
+            const j: *PtrJob = @ptrCast(@alignCast(raw));
+            const alloc = j.pool.threadSafeAllocator();
+            j.result = dns.resolvePtrSync(alloc, j.ip) catch null;
+            j.pool.postCompletion(deliver, j);
+        }
+
+        fn deliver(raw: *anyopaque) void {
+            const j: *PtrJob = @ptrCast(@alignCast(raw));
+            const alloc = j.pool.threadSafeAllocator();
+            defer {
+                if (j.result) |r| alloc.free(r);
+                alloc.free(j.ip_str);
+                alloc.destroy(j);
+            }
+            j.cb(j.cb_ctx, j.req_id, j.ip_str, j.result);
+        }
+    };
+
+    pub fn resolvePtrAsync(
+        self: *WorkerPool,
+        ip: cidr.IpAddr,
+        ip_str: []const u8,
+        req_id: u64,
+        cb: PtrResolveCallback,
+        cb_ctx: ?*anyopaque,
+    ) !void {
+        const alloc = self.threadSafeAllocator();
+        const job = try alloc.create(PtrJob);
+        errdefer alloc.destroy(job);
+        job.* = .{
+            .pool = self,
+            .ip = ip,
+            .ip_str = try alloc.dupe(u8, ip_str),
+            .req_id = req_id,
+            .cb = cb,
+            .cb_ctx = cb_ctx,
+        };
+        errdefer alloc.free(job.ip_str);
+        try self.submit(PtrJob.run, job);
+    }
+
     const AtomicWriteJob = struct {
         pool: *WorkerPool,
         path: []u8,
@@ -387,8 +529,7 @@ pub const WorkerPool = struct {
             }
         }
 
-        fn run(raw: *anyopaque) void {
-            const j: *AtomicWriteJob = @ptrCast(@alignCast(raw));
+        fn execute(j: *AtomicWriteJob) void {
             const alloc = j.pool.threadSafeAllocator();
             defer {
                 alloc.free(j.path);
@@ -421,6 +562,22 @@ pub const WorkerPool = struct {
         }
     };
 
+    fn drainWriteQueue(raw: *anyopaque) void {
+        const self: *WorkerPool = @ptrCast(@alignCast(raw));
+        lockSpin(&self.write_exec_mutex);
+        defer self.write_exec_mutex.unlock();
+
+        while (true) {
+            const j: *AtomicWriteJob = (blk: {
+                lockSpin(&self.write_queue_mutex);
+                defer self.write_queue_mutex.unlock();
+                if (self.write_jobs.items.len == 0) break :blk @as(?*AtomicWriteJob, null);
+                break :blk @as(?*AtomicWriteJob, self.write_jobs.orderedRemove(0));
+            }) orelse break;
+            j.execute();
+        }
+    }
+
     /// Schedule a crash-safe temp+fsync+rename write off the main reactor thread.
     pub fn submitAtomicWrite(self: *WorkerPool, path: []const u8, data: []const u8, mode: std.posix.mode_t) !void {
         const alloc = self.threadSafeAllocator();
@@ -436,7 +593,22 @@ pub const WorkerPool = struct {
             alloc.free(job.path);
             alloc.free(job.data);
         }
-        try self.submit(AtomicWriteJob.run, job);
+        {
+            lockSpin(&self.write_queue_mutex);
+            defer self.write_queue_mutex.unlock();
+            try self.write_jobs.append(alloc, job);
+        }
+        self.submit(WorkerPool.drainWriteQueue, self) catch |err| {
+            lockSpin(&self.write_queue_mutex);
+            defer self.write_queue_mutex.unlock();
+            for (self.write_jobs.items, 0..) |wj, idx| {
+                if (wj == job) {
+                    _ = self.write_jobs.orderedRemove(idx);
+                    break;
+                }
+            }
+            return err;
+        };
     }
 };
 
@@ -602,4 +774,24 @@ test "WorkerPool resolveHostAsync fast-path literal, worker UDP DNS resolution, 
     try std.testing.expect(cache_immediate);
     try std.testing.expectEqual(@as(usize, 3), cb.count);
     try std.testing.expectEqualSlices(u8, &.{ 10, 42, 0, 9 }, &cb.last_ip.?.v4);
+
+    // 4. Background atomic file write completes cleanly on waitIdle
+    const tmp_path = ".zig-cache/worker_pool_atomic_test.txt";
+    try pool.submitAtomicWrite(tmp_path, "first-write", 0o644);
+    try pool.submitAtomicWrite(tmp_path, "second-atomic-write", 0o644);
+    pool.waitIdle();
+
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer {
+        socket.closeFd(fd);
+        const pz = a.allocSentinel(u8, tmp_path.len, 0) catch null;
+        if (pz) |s| {
+            defer a.free(s);
+            @memcpy(s, tmp_path);
+            _ = std.posix.system.unlinkat(std.posix.AT.FDCWD, s.ptr, 0);
+        }
+    }
+    var rbuf: [64]u8 = undefined;
+    const n = try std.posix.read(fd, &rbuf);
+    try std.testing.expectEqualStrings("second-atomic-write", rbuf[0..n]);
 }
